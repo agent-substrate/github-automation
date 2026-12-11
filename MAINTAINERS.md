@@ -6,6 +6,7 @@ The current maintainers of this repo are listed below.
 | ---------------- | ---------------- | -------------------- |
 | Benjamin Elder   | BenTheElder      | Google               |
 | Dmitry Berkovich | dberkov          | Google               |
+| Eitan Yarmush    | EItanya          | Solo                 |
 | Tim Hockin       | thockin          | Google               |
 
 ## Maintainer Affiliation Updates
@@ -17,8 +18,7 @@ diversity during project evaluations.
 
 ---
 
-This list must be kept in sync with the
-[CNCF Project Maintainers list](https://github.com/cncf/foundation/blob/main/project-maintainers.csv).
+<!--This list must be kept in sync with the [CNCF Project Maintainers list](https://github.com/cncf/foundation/blob/main/project-maintainers.csv).-->
 
 See [the project Governance](https://github.com/agent-substrate/substrate/blob/main/GOVERNANCE.md) for how maintainers are selected,
 replaced, and removed.
