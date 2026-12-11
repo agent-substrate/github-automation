@@ -1,0 +1,33 @@
+# Slash Commands
+
+Comment handlers read the webhook JSON payload directly from `GITHUB_EVENT_PATH` inside the Go CLI rather than interpolating comment text into shell scripts.
+
+## Parsing And Authorization
+
+- Commands must appear alone on their own line (case-insensitive, leading and trailing whitespace trimmed). Lines with trailing arguments are ignored.
+- Fenced code blocks, HTML comments, and markdown blockquotes (`>`) are ignored.
+- Comments on plain issues (not pull requests) and comments from bots (`user.type == "Bot"` or login ending in `[bot]`) are ignored.
+- Callers are authorized against live `OWNERS` on `default_branch` (`main` by default). Any `approver` or `reviewer` listed in any `OWNERS` file qualifies.
+
+## `/retest`
+
+Handled by `retest` using `GITHUB_TOKEN` (no extra secrets) on open pull requests.
+
+- Selects the latest `pull_request` workflow run per workflow path (falling back to workflow name) matching the pull request's head SHA, head branch, head repository, and PR number (when populated on the run payload).
+- Skips the current workflow run and excluded workflows. Defaults are `owners-check.yaml`, `owners-review-trigger.yaml`, `pr-gate.yaml`, `retest.yaml`, and `merge-queue.yaml` (matched by filename, filename without `.yaml`/`.yml`, or workflow name), configurable via `exclude_workflows` or `--exclude-workflows`.
+- For completed latest runs, requests `rerun-failed-jobs` on `failure` and `timed_out`, and requests a full workflow `rerun` on `cancelled`.
+
+## `/ok-to-test`
+
+Handled by `retest` using `GITHUB_TOKEN` (no extra secrets) on open pull requests to unblock first-time fork runs awaiting approval (`action_required`).
+
+- Uses the same `default_branch` `OWNERS` check as `/retest`, except the pull request author cannot approve runs on their own pull request (`comment.user.id == pr.user.id`). Positive numeric IDs for both users and a non-empty `comment.created_at` timestamp are required.
+- Approves `pull_request` and `pull_request_review` runs on the pull request's head SHA that are awaiting approval (`status == "action_required"` or `completed`/`action_required`), excluding the current run, whose `created_at` is present and at or before `comment.created_at`. Head branch, head repository, and PR number are checked when populated on the run payload.
+
+## `/enqueue`
+
+Handled by `merge-queue` using `substrate-merge-bot` to re-enqueue an approved pull request evicted from the merge queue (for example after a CI timeout or flake) when branch checks are already green.
+
+- Requires an `issue_comment` event with `action == "created"`. Non-`created` actions are ignored, and `issue_comment` events cannot run with `--dequeue`.
+- Runs the same [merge-queue](merge-queue.md) checks as automatic triggers, so it cannot bypass `owners`, live `OWNERS` approval, `DO NOT MERGE`, or draft checks.
+- Reconciles only the commented pull request while still checking open sibling pull requests sharing its head SHA and base branch for `DO NOT MERGE` or fetch failures.

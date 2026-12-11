@@ -1,0 +1,103 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Reusable workflow for ready-for-pr issue gating (zero secrets, GITHUB_TOKEN only).
+# Never checks out the calling repo or PR code.
+name: pr-gate
+on:
+  workflow_call:
+    inputs:
+      automation_repo:
+        description: repository hosting github-automation
+        type: string
+        default: agent-substrate/github-automation
+      automation_ref:
+        description: pinned commit SHA or v-prefixed version tag of github-automation to run
+        type: string
+        required: true
+      default_branch:
+        description: default branch for OWNERS and release cherry-pick validation
+        type: string
+        default: main
+      required_label:
+        description: label required on linked open issue
+        type: string
+        default: ready-for-pr
+      exempt_labels:
+        description: comma-separated PR labels exempt from issue gate
+        type: string
+        default: skip-issue-check
+      dry_run:
+        description: comment only without closing PR or cancelling CI
+        type: boolean
+        default: true
+      comment:
+        description: post or update explanatory comment when PR fails gate
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  pr-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate inputs
+        id: validate
+        env:
+          AUTOMATION_REPO: ${{ inputs.automation_repo }}
+          AUTOMATION_REF: ${{ inputs.automation_ref }}
+        run: |
+          if [[ ! "${AUTOMATION_REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "invalid automation_repo: expected owner/repo" >&2
+            exit 1
+          fi
+          if [[ ! "${AUTOMATION_REF}" =~ ^([0-9a-f]{40}|v[0-9]+(\.[0-9]+)*)$ ]]; then
+            echo "invalid automation_ref: expected 40-character lowercase hex SHA or v-prefixed version tag" >&2
+            exit 1
+          fi
+          if [[ "${AUTOMATION_REF}" == v* ]]; then
+            echo "checkout_ref=refs/tags/${AUTOMATION_REF}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "checkout_ref=${AUTOMATION_REF}" >> "${GITHUB_OUTPUT}"
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ${{ inputs.automation_repo }}
+          ref: ${{ steps.validate.outputs.checkout_ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run pr-gate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ inputs.default_branch }}
+          REQUIRED_LABEL: ${{ inputs.required_label }}
+          EXEMPT_LABELS: ${{ inputs.exempt_labels }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          POST_COMMENT: ${{ inputs.comment }}
+        run: >-
+          go run ./cmd/github-automation pr-gate
+          --default-branch="${DEFAULT_BRANCH}"
+          --required-label="${REQUIRED_LABEL}"
+          --exempt-labels="${EXEMPT_LABELS}"
+          --dry-run="${DRY_RUN}"
+          --comment="${POST_COMMENT}"

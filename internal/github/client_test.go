@@ -1,0 +1,589 @@
+// Copyright 2026 The Agent Substrate Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package github
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPaginationAndCrossOriginGuard(t *testing.T) {
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
+			t.Errorf("expected bearer token, got %q", got)
+		}
+		if r.URL.Path == "/repos/o/r/pulls/1/reviews" {
+			if r.URL.Query().Get("page") == "2" {
+				_ = json.NewEncoder(w).Encode([]Review{{ID: 2, State: "APPROVED"}})
+				return
+			}
+			w.Header().Set("Link", fmt.Sprintf(`<%s/repos/o/r/pulls/1/reviews?per_page=100&page=2>; rel="next"`, srvURL))
+			_ = json.NewEncoder(w).Encode([]Review{{ID: 1, State: "COMMENTED"}})
+			return
+		}
+		if r.URL.Path == "/repos/o/r/pulls/2/reviews" {
+			w.Header().Set("Link", `<https://evil.example/steal>; rel="next"`)
+			_ = json.NewEncoder(w).Encode([]Review{{ID: 1}})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	c := NewClient("test-token", WithBaseURL(srv.URL))
+
+	reviews, err := c.ListPullRequestReviews(context.Background(), "o", "r", 1)
+	if err != nil {
+		t.Fatalf("unexpected error listing reviews: %v", err)
+	}
+	if len(reviews) != 2 || reviews[0].ID != 1 || reviews[1].ID != 2 {
+		t.Fatalf("expected 2 paginated reviews, got %+v", reviews)
+	}
+
+	if _, err := c.ListPullRequestReviews(context.Background(), "o", "r", 2); err == nil {
+		t.Fatal("expected cross-origin Link header to fail")
+	}
+}
+
+func TestListPullRequestFilesFailsClosedAtCap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		files := make([]PullRequestFile, MaxPRFiles)
+		for i := range files {
+			files[i] = PullRequestFile{Filename: fmt.Sprintf("f%d.go", i)}
+		}
+		_ = json.NewEncoder(w).Encode(files)
+	}))
+	defer srv.Close()
+
+	c := NewClient("tok", WithBaseURL(srv.URL))
+	if _, err := c.ListPullRequestFiles(context.Background(), "o", "r", 42); err == nil {
+		t.Fatal("expected error at 3000-file cap")
+	}
+}
+
+func TestListOpenPullRequestsByHeadSHA(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequests":{
+				"pageInfo":{"hasNextPage":true,"endCursor":"c1"},
+				"nodes":[{"number":10,"headRefOid":"aaa"},{"number":11,"headRefOid":"target"}]
+			}}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequests":{
+			"pageInfo":{"hasNextPage":false,"endCursor":""},
+			"nodes":[{"number":12,"headRefOid":"TARGET"}]
+		}}}}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient("tok", WithGraphQLURL(srv.URL))
+	got, err := c.ListOpenPullRequestsByHeadSHA(context.Background(), "o", "r", "target")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []int{11, 12}
+	if !slices.Equal(got, want) {
+		t.Fatalf("expected PRs %v, but got %v", want, got)
+	}
+}
+
+func TestGraphQLErrorsFail(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"errors":[{"message":"forbidden"}]}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient("tok", WithGraphQLURL(srv.URL))
+	if err := c.EnqueuePullRequest(context.Background(), "PR_1", "sha1"); err == nil {
+		t.Fatal("expected graphql error")
+	}
+}
+
+func TestClientHardening(t *testing.T) {
+	t.Run("rejects response body exceeding cap", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"message":"` + strings.Repeat("a", 64) + `"}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient("tok", WithBaseURL(srv.URL))
+		c.maxResponseBody = 32
+		if _, err := c.GetBranchHeadSHA(context.Background(), "o", "r", "main"); err == nil {
+			t.Fatal("expected error when response exceeds maxResponseBody")
+		}
+	})
+
+	t.Run("refuses cross-origin redirect", func(t *testing.T) {
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"object":{"sha":"abc"}}`))
+		}))
+		defer target.Close()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/other", http.StatusFound)
+		}))
+		defer srv.Close()
+
+		c := NewClient("tok", WithBaseURL(srv.URL))
+		if _, err := c.GetBranchHeadSHA(context.Background(), "o", "r", "main"); err == nil {
+			t.Fatal("expected cross-origin redirect to fail")
+		}
+	})
+
+	t.Run("validates endpoint scheme for non-loopback hosts", func(t *testing.T) {
+		valid := []string{"https://api.github.com", "http://127.0.0.1:8080", "http://[::1]:8080", "http://localhost:9000"}
+		for _, u := range valid {
+			if err := ValidateEndpointURL(u); err != nil {
+				t.Errorf("expected %q valid, got %v", u, err)
+			}
+		}
+		invalid := []string{"http://api.github.com", "ftp://api.github.com", "https:///nohost", "http://example.com:443", "https://user:pass@api.github.com", "http://user@127.0.0.1:8080"}
+		for _, u := range invalid {
+			if err := ValidateEndpointURL(u); err == nil {
+				t.Errorf("expected %q invalid", u)
+			}
+		}
+		c := NewClient("tok", WithBaseURL("http://api.github.com"))
+		if _, err := c.GetBranchHeadSHA(context.Background(), "o", "r", "main"); err == nil {
+			t.Fatal("expected request to non-loopback http URL to fail")
+		}
+	})
+
+	t.Run("retries GET and check-run POST/PATCH on 429/5xx, never other POSTs", func(t *testing.T) {
+		getCalls := 0
+		createCalls := 0
+		updateCalls := 0
+		cancelCalls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet:
+				getCalls++
+				if getCalls == 1 {
+					w.Header().Set("Retry-After", "1")
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				if getCalls == 2 {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				_, _ = w.Write([]byte(`{"object":{"sha":"oksha"}}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/check-runs":
+				createCalls++
+				if createCalls == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = w.Write([]byte(`{"id":42,"name":"owners","status":"in_progress"}`))
+			case r.Method == http.MethodPatch && r.URL.Path == "/repos/o/r/check-runs/42":
+				updateCalls++
+				var raw map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+					t.Errorf("failed to decode patch payload: %v", err)
+				}
+				if _, hasHead := raw["head_sha"]; hasHead {
+					t.Errorf("UpdateCheckRun should omit head_sha, got %v", raw)
+				}
+				if raw["started_at"] != "2026-12-10T08:00:00Z" {
+					t.Errorf("UpdateCheckRun should forward started_at, got %v", raw["started_at"])
+				}
+				if updateCalls == 1 {
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				_, _ = w.Write([]byte(`{"id":42,"name":"owners","status":"completed","conclusion":"success"}`))
+			default:
+				cancelCalls++
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		defer srv.Close()
+
+		var sleeps []time.Duration
+		c := NewClient("tok", WithBaseURL(srv.URL))
+		c.retryBaseDelay = 10 * time.Millisecond
+		c.sleepFn = func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		}
+		sha, err := c.GetBranchHeadSHA(context.Background(), "o", "r", "main")
+		if err != nil || sha != "oksha" || getCalls != 3 {
+			t.Fatalf("expected GET retry recovery, sha=%q calls=%d err=%v", sha, getCalls, err)
+		}
+		cr, err := c.CreateCheckRun(context.Background(), "o", "r", CheckRunRequest{Name: "owners", HeadSHA: "abc", Status: "in_progress"})
+		if err != nil || cr.ID != 42 || createCalls != 2 {
+			t.Fatalf("expected CreateCheckRun retry recovery, cr=%+v calls=%d err=%v", cr, createCalls, err)
+		}
+		if _, err := c.UpdateCheckRun(context.Background(), "o", "r", 42, CheckRunRequest{Name: "owners", HeadSHA: "abc", Status: "queued", StartedAt: "2026-12-10T08:00:00Z"}); err != nil || updateCalls != 2 {
+			t.Fatalf("expected UpdateCheckRun retry recovery, calls=%d err=%v", updateCalls, err)
+		}
+		wantSleeps := []time.Duration{time.Second, 20 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond}
+		if !slices.Equal(sleeps, wantSleeps) {
+			t.Fatalf("expected retry delays %v, got %v", wantSleeps, sleeps)
+		}
+		if err := c.CancelWorkflowRun(context.Background(), "o", "r", 99); err == nil {
+			t.Fatal("expected CancelWorkflowRun 500 error")
+		}
+		if cancelCalls != 1 {
+			t.Fatalf("expected non-check-run POST not to retry, got %d calls", cancelCalls)
+		}
+	})
+
+	t.Run("rejects empty or null GraphQL data and nil repository", func(t *testing.T) {
+		payloads := []string{`{}`, `{"data":null}`, `{"data":{"repository":null}}`}
+		for _, body := range payloads {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			c := NewClient("tok", WithGraphQLURL(srv.URL))
+			if _, err := c.ListOpenPullRequestsByHeadSHA(context.Background(), "o", "r", "abc"); err == nil {
+				t.Errorf("ListOpenPullRequestsByHeadSHA accepted %s", body)
+			}
+			if _, err := c.ListOpenPullRequests(context.Background(), "o", "r", time.Time{}); err == nil {
+				t.Errorf("ListOpenPullRequests accepted %s", body)
+			}
+			if _, err := c.ListMergeQueueEntries(context.Background(), "o", "r", "main"); err == nil {
+				t.Errorf("ListMergeQueueEntries accepted %s", body)
+			}
+			srv.Close()
+		}
+	})
+
+	t.Run("returns ErrNoMergeQueue when branch mergeQueue is null", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"data":{"repository":{"mergeQueue":null}}}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient("tok", WithGraphQLURL(srv.URL))
+		_, err := c.ListMergeQueueEntries(context.Background(), "o", "r", "main")
+		if !errors.Is(err, ErrNoMergeQueue) {
+			t.Fatalf("expected ErrNoMergeQueue, got %v", err)
+		}
+	})
+
+	t.Run("paginates check runs with filter=latest and app_id", func(t *testing.T) {
+		var srvURL string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("filter") != "latest" {
+				t.Errorf("expected filter=latest, got %q", r.URL.RawQuery)
+			}
+			if r.URL.Query().Get("app_id") != "777" {
+				t.Errorf("expected app_id=777, got %q", r.URL.RawQuery)
+			}
+			if r.URL.Query().Get("page") == "2" {
+				_, _ = w.Write([]byte(`{"check_runs":[{"id":2,"name":"owners"}]}`))
+				return
+			}
+			w.Header().Set("Link", fmt.Sprintf(`<%s/repos/o/r/commits/abc/check-runs?per_page=100&filter=latest&check_name=owners&app_id=777&page=2>; rel="next"`, srvURL))
+			_, _ = w.Write([]byte(`{"check_runs":[{"id":1,"name":"owners"}]}`))
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+
+		c := NewClient("tok", WithBaseURL(srv.URL))
+		runs, err := c.ListCheckRunsForRef(context.Background(), "o", "r", "abc", "owners", 777)
+		if err != nil || len(runs) != 2 {
+			t.Fatalf("expected 2 check runs, got runs=%+v err=%v", runs, err)
+		}
+	})
+
+	t.Run("paginates CompareCommits and GetCommitFiles", func(t *testing.T) {
+		var srvURL string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/repos/o/r/compare/base...head":
+				if r.URL.Query().Get("page") == "2" {
+					_, _ = w.Write([]byte(`{"status":"ahead","total_commits":2,"commits":[{"sha":"c2","parents":[{"sha":"c1"}]}]}`))
+					return
+				}
+				w.Header().Set("Link", fmt.Sprintf(`<%s/repos/o/r/compare/base...head?per_page=100&page=2>; rel="next"`, srvURL))
+				_, _ = w.Write([]byte(`{"status":"ahead","total_commits":2,"commits":[{"sha":"c1","parents":[{"sha":"base"}]}]}`))
+			case "/repos/o/r/commits/c1":
+				if r.URL.Query().Get("page") == "2" {
+					_, _ = w.Write([]byte(`{"files":[{"filename":"b.go"}]}`))
+					return
+				}
+				w.Header().Set("Link", fmt.Sprintf(`<%s/repos/o/r/commits/c1?per_page=100&page=2>; rel="next"`, srvURL))
+				_, _ = w.Write([]byte(`{"files":[{"filename":"a.go"}]}`))
+			case "/repos/o/r/commits/missing":
+				_, _ = w.Write([]byte(`{"sha":"missing"}`))
+			case "/repos/o/r/commits/missing-page2":
+				if r.URL.Query().Get("page") == "2" {
+					_, _ = w.Write([]byte(`{"sha":"missing-page2"}`))
+					return
+				}
+				w.Header().Set("Link", fmt.Sprintf(`<%s/repos/o/r/commits/missing-page2?per_page=100&page=2>; rel="next"`, srvURL))
+				_, _ = w.Write([]byte(`{"files":[{"filename":"a.go"}]}`))
+			case "/repos/o/r/git/trees/dirsha":
+				if r.URL.RawQuery != "" {
+					t.Errorf("expected non-recursive tree query, got %q", r.URL.RawQuery)
+				}
+				_, _ = w.Write([]byte(`{"truncated":false,"tree":[{"path":"OWNERS","type":"blob","mode":"100644","sha":"b1"}]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+
+		c := NewClient("tok", WithBaseURL(srv.URL))
+		cmp, err := c.CompareCommits(context.Background(), "o", "r", "base", "head")
+		if err != nil || len(cmp.Commits) != 2 || cmp.Commits[1].Parents[0].SHA != "c1" {
+			t.Fatalf("unexpected comparison: cmp=%+v err=%v", cmp, err)
+		}
+		files, err := c.GetCommitFiles(context.Background(), "o", "r", "c1")
+		if err != nil || len(files) != 2 {
+			t.Fatalf("unexpected commit files: files=%+v err=%v", files, err)
+		}
+		if _, err := c.GetCommitFiles(context.Background(), "o", "r", "missing"); err == nil {
+			t.Fatal("expected error when commit response omits files")
+		}
+		if _, err := c.GetCommitFiles(context.Background(), "o", "r", "missing-page2"); err == nil {
+			t.Fatal("expected error when commit response omits files on page 2")
+		}
+		entries, _, err := c.ListTreeNonRecursive(context.Background(), "o", "r", "dirsha")
+		if err != nil || len(entries) != 1 || entries[0].SHA != "b1" {
+			t.Fatalf("unexpected non-recursive tree entries=%+v err=%v", entries, err)
+		}
+	})
+
+	t.Run("GetFileRaw decodes regular file and rejects symlink or size mismatch", func(t *testing.T) {
+		raw := "approvers:\n  - root\n"
+		encoded := base64.StdEncoding.EncodeToString([]byte(raw))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/repos/o/r/contents/OWNERS":
+				_ = json.NewEncoder(w).Encode(map[string]any{"type": "file", "encoding": "base64", "size": len(raw), "content": encoded})
+			case "/repos/o/r/contents/badsize/OWNERS":
+				_ = json.NewEncoder(w).Encode(map[string]any{"type": "file", "encoding": "base64", "size": 99, "content": encoded})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"type": "symlink", "target": "other"})
+			}
+		}))
+		defer srv.Close()
+
+		c := NewClient("tok", WithBaseURL(srv.URL))
+		got, err := c.GetFileRaw(context.Background(), "o", "r", "sha1", "OWNERS")
+		if err != nil || string(got) != raw {
+			t.Fatalf("unexpected file body %q err=%v", got, err)
+		}
+		if _, err := c.GetFileRaw(context.Background(), "o", "r", "sha1", "badsize/OWNERS"); err == nil {
+			t.Fatal("expected size mismatch to fail")
+		}
+		if _, err := c.GetFileRaw(context.Background(), "o", "r", "sha1", "sub/OWNERS"); err == nil {
+			t.Fatal("expected symlink contents entry to fail")
+		}
+	})
+
+	t.Run("paginates ListMatchingRefs and calls RerunWorkflowRun", func(t *testing.T) {
+		var (
+			srvURL   string
+			reranAll bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/repos/o/r/git/matching-refs/heads/gh-readonly-queue/":
+				if r.URL.Query().Get("page") == "2" {
+					_, _ = w.Write([]byte(`[{"ref":"refs/heads/gh-readonly-queue/release-1.0/pr-2","object":{"sha":"sha2"}}]`))
+					return
+				}
+				w.Header().Set("Link", fmt.Sprintf(`<%s/repos/o/r/git/matching-refs/heads/gh-readonly-queue/?per_page=100&page=2>; rel="next"`, srvURL))
+				_, _ = w.Write([]byte(`[{"ref":"refs/heads/gh-readonly-queue/main/pr-1","object":{"sha":"sha1"}}]`))
+			case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/actions/runs/55/rerun":
+				reranAll = true
+				w.WriteHeader(http.StatusCreated)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+
+		c := NewClient("tok", WithBaseURL(srv.URL))
+		refs, err := c.ListMatchingRefs(context.Background(), "o", "r", "heads/gh-readonly-queue/")
+		if err != nil || len(refs) != 2 || refs[1].Object.SHA != "sha2" {
+			t.Fatalf("unexpected matching refs: refs=%+v err=%v", refs, err)
+		}
+		if err := c.RerunWorkflowRun(context.Background(), "o", "r", 55); err != nil || !reranAll {
+			t.Fatalf("expected RerunWorkflowRun call, reranAll=%v err=%v", reranAll, err)
+		}
+	})
+
+	t.Run("LatestBaseRefChangedAt decodes GraphQL timeline item and fails closed", func(t *testing.T) {
+		wantTS := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
+		cases := []struct {
+			name    string
+			body    string
+			want    time.Time
+			wantErr bool
+		}{
+			{
+				name: "zero events",
+				body: `{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[]}}}}}`,
+			},
+			{
+				name: "one valid event",
+				body: `{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[{"__typename":"BaseRefChangedEvent","createdAt":"2026-12-09T02:00:00Z"}]}}}}}`,
+				want: wantTS,
+			},
+			{
+				name:    "null repository",
+				body:    `{"data":{"repository":null}}`,
+				wantErr: true,
+			},
+			{
+				name:    "null pullRequest",
+				body:    `{"data":{"repository":{"pullRequest":null}}}`,
+				wantErr: true,
+			},
+			{
+				name:    "null timelineItems",
+				body:    `{"data":{"repository":{"pullRequest":{"timelineItems":null}}}}`,
+				wantErr: true,
+			},
+			{
+				name:    "null nodes",
+				body:    `{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":null}}}}}`,
+				wantErr: true,
+			},
+			{
+				name:    "missing nodes",
+				body:    `{"data":{"repository":{"pullRequest":{"timelineItems":{}}}}}`,
+				wantErr: true,
+			},
+			{
+				name:    "more than one node",
+				body:    `{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[{"__typename":"BaseRefChangedEvent","createdAt":"2026-12-09T01:00:00Z"},{"__typename":"BaseRefChangedEvent","createdAt":"2026-12-09T02:00:00Z"}]}}}}}`,
+				wantErr: true,
+			},
+			{
+				name:    "null node",
+				body:    `{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[null]}}}}}`,
+				wantErr: true,
+			},
+			{
+				name:    "unexpected typename",
+				body:    `{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[{"__typename":"LabeledEvent","createdAt":"2026-12-09T02:00:00Z"}]}}}}}`,
+				wantErr: true,
+			},
+			{
+				name:    "missing timestamp",
+				body:    `{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[{"__typename":"BaseRefChangedEvent","createdAt":""}]}}}}}`,
+				wantErr: true,
+			},
+			{
+				name:    "malformed timestamp",
+				body:    `{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[{"__typename":"BaseRefChangedEvent","createdAt":"not-rfc3339"}]}}}}}`,
+				wantErr: true,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer srv.Close()
+				c := NewClient("tok", WithGraphQLURL(srv.URL))
+				got, err := c.LatestBaseRefChangedAt(context.Background(), "o", "r", 7)
+				if tc.wantErr {
+					if err == nil {
+						t.Fatalf("expected error, got %v", got)
+					}
+					return
+				}
+				if err != nil || !got.Equal(tc.want) {
+					t.Fatalf("got (%v, %v), want (%v, nil)", got, err, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("retries GraphQLQuery, HTTP 403 with Retry-After, and transient transport errors", func(t *testing.T) {
+		queryCalls := 0
+		mutCalls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Query string `json:"query"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if strings.HasPrefix(body.Query, "mutation") {
+				mutCalls++
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			queryCalls++
+			if queryCalls == 1 {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":{"ok":true}}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient("tok", WithGraphQLURL(srv.URL))
+		c.sleepFn = func(context.Context, time.Duration) error { return nil }
+		var out struct {
+			OK bool `json:"ok"`
+		}
+		if err := c.GraphQLQuery(context.Background(), "query { ok }", nil, &out); err != nil || !out.OK || queryCalls != 2 {
+			t.Fatalf("expected GraphQLQuery retry on 403 Retry-After, out=%+v calls=%d err=%v", out, queryCalls, err)
+		}
+		if err := c.GraphQLMutation(context.Background(), "mutation { x }", nil, nil); err == nil || mutCalls != 1 {
+			t.Fatalf("expected GraphQLMutation not to retry, calls=%d err=%v", mutCalls, err)
+		}
+
+		transportCalls := 0
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			transportCalls++
+			if transportCalls == 1 {
+				return nil, errors.New("temporary reset")
+			}
+			return nil, context.DeadlineExceeded
+		})
+		tc := NewClient("tok", WithBaseURL("https://api.github.com"), WithHTTPClient(&http.Client{Transport: rt}))
+		tc.sleepFn = func(context.Context, time.Duration) error { return nil }
+		if _, err := tc.GetBranchHeadSHA(context.Background(), "o", "r", "main"); !errors.Is(err, context.DeadlineExceeded) || transportCalls != 2 {
+			t.Fatalf("expected retry on transient error and stop on DeadlineExceeded, calls=%d err=%v", transportCalls, err)
+		}
+
+		// case-insensitive scheme/host accepted in sameOriginRedirect
+		origin, _ := url.Parse("https://API.GitHub.com/a")
+		next, _ := url.Parse("HTTPS://api.github.com/b")
+		if err := sameOriginRedirect(&http.Request{URL: next}, []*http.Request{{URL: origin}}); err != nil {
+			t.Fatalf("expected case-insensitive same-origin redirect allowed, got %v", err)
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }

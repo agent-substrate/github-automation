@@ -1,0 +1,5 @@
+# Root OWNERS for agent-substrate/github-automation.
+approvers:
+  - BenTheElder
+  - dberkov
+  - thockin

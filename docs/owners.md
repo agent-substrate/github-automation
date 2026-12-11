@@ -1,0 +1,70 @@
+# OWNERS Checks
+
+`owners-check` verifies path-scoped `OWNERS` approvals on pull requests and `merge_group` commits and reports the pinned `owners` Check Run using `substrate-owners-bot`.
+
+## OWNERS Format
+
+`OWNERS` files use a strict YAML subset with no `OWNERS_ALIASES`, GitHub teams, or regex `filters`:
+
+```yaml
+approvers:
+  - BenTheElder
+reviewers:
+  - someone
+options:
+  no_parent_owners: false
+```
+
+- Only a single YAML document is allowed per file, and unknown fields are rejected.
+- Usernames must be 1 to 39 characters of ASCII letters, digits, single hyphens (no `--`), or underscores, starting and ending with a letter or digit. `@mentions`, `org/team` handles, `[bot]` accounts, and surrounding whitespace fail closed.
+- Handles are normalized to lowercase, deduplicated, and sorted.
+- Symlinks and other non-regular git entries named `OWNERS` (`mode != 100644`) are rejected.
+- The root `OWNERS` file must exist and list at least one approver.
+
+## Path Inheritance And Root Escalation
+
+- Eligible approvers for a file are the union of `approvers` from its directory walking up to root, stopping at the first `OWNERS` file with `options.no_parent_owners: true`.
+- `options.no_parent_owners: true` requires at least one entry in that file's `approvers`. With a sole approver, that user's own pull requests cannot be approved (including by root approvers on non-root-only files).
+- Any path with an `OWNERS` segment at any depth, `.github`, and any path under `.github/` always require a root `OWNERS` approver.
+- Non-canonical paths (empty, NUL byte, backslash, leading or trailing slash, or empty, `.`, or `..` segments) fail closed.
+- Pull requests with zero changed files still require a root `OWNERS` approver.
+- Renames require coverage for both `filename` and `previous_filename`.
+- Pull requests or merge-group commits at or above 3000 files, or where the paginated `/pulls/{n}/files` count does not match `pr.changed_files`, fail closed.
+- `reviewers` does not grant approval. It grants `/retest`, `/ok-to-test`, `/enqueue`, and the `release-*` cherry-pick exemption in `pr-gate`. See [docs/commands.md](commands.md) and [docs/pr-gate.md](pr-gate.md).
+
+## Review Rules
+
+- Pull-request evaluations load `OWNERS` from the live tip of `refs/heads/<base_ref>`, not from the pull request head or stale `pr.base.sha`.
+- Reviews are sorted by `submitted_at` (tie-broken by numeric review ID). Only `APPROVED`, `CHANGES_REQUESTED`, and `DISMISSED` affect a reviewer's latest decision; comment-only reviews are ignored.
+- Each reviewer's latest decision must be `APPROVED`. A later `CHANGES_REQUESTED` or `DISMISSED` from the same reviewer withdraws their approval, and there is no cross-approver `CHANGES_REQUESTED` veto.
+- Organization membership and repository `author_association` are not required; any listed non-bot GitHub account matches.
+- Bot reviews (`user.type == "Bot"` or login ending in `[bot]`) are ignored.
+- Authors are not implicitly approved. Self-approval blocks `review.user.id == pr.user.id` only, matching Kubernetes Prow `/lgtm` and default GitHub `CODEOWNERS`.
+- `review.commit_id` must match `pr.head.sha`.
+- Approvals submitted at or before the pull request's latest `base_ref_changed` event are ignored as stale. The timestamp is read through a single GraphQL `timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 1)` query, failing closed on missing or null `nodes`, multiple nodes, unexpected `__typename`, or invalid timestamps.
+- The PR snapshot (state, head SHA, base ref, changed-file count, commit count, and hold label) is re-fetched after reading reviews and timeline state. If it drifted while state, head SHA, and base ref stayed the same, evaluation retries once; otherwise it fails closed.
+- The `DO NOT MERGE` label (configured via `hold_label` or `--hold-label`) blocks approval.
+
+## Check Run Lifecycle
+
+- Pull-request runs start in `queued` status with title `"Evaluating OWNERS"` and patch in place. Approved runs finish as `completed`/`success`. Unapproved or held runs remain `queued` (with a refreshed `started_at`) so GitHub rolls them up as `PENDING` instead of `FAILURE` on the pull request list.
+- Evaluation errors and `merge_group` rejections finish as `completed`/`failure`. `merge_group` runs start in `in_progress`.
+- When multiple open pull requests on managed base branches share one `head_sha`, all of them are evaluated together and approval is grouped per base branch. Each matched base branch needs at least one approved, unheld pull request and no held pull request on that SHA.
+- On `synchronize`, the CLI also re-evaluates `event.before` so open sibling pull requests still pointing at the previous commit are refreshed.
+- Sweep mode (`--sweep`) requires `--owners-app-id > 0` unless `--dry-run` is true. It skips publishing while an active evaluation (`in_progress`, `pending`, `waiting`, `requested`, or `queued` titled `"Evaluating OWNERS"`) has a non-zero `started_at` less than 10 minutes old, skips when the latest check run's `started_at` or `completed_at` is newer than the evaluation start (anchored before listing open pull requests when `--since=0s`), and skips unchanged `status`, `conclusion`, `title`, and `summary`.
+
+## Merge Group Verification
+
+On `merge_group`, `owners-check` compares the live tip of the target branch against `merge_group.head_sha` using GraphQL `repository.mergeQueue(branch).entries`:
+
+- Every commit in the range must form a continuous single-parent squash chain, mapped to a unique open queued pull request whose head SHA and base branch match the queue entry.
+- Each queued pull request is evaluated against the `OWNERS` tree at its parent commit so `OWNERS` changes queued ahead in the same batch take effect for pull requests behind them.
+- Every file changed by each merge-group commit must appear in that pull request's evaluated paths (and remain under 3000 files).
+- If a non-tip ancestor pull request merges mid-evaluation, verification retries once against the updated base branch.
+- The Check Run summary records the base SHA, valid approvals, up to 30 uncovered paths, and ignored reviews (truncated at 60,000 bytes).
+
+## Local Dry Runs
+
+Outside `--dry-run=true`, `--branches` is required and cannot be blank. Under `--dry-run=true`, `--branches` may be omitted (passing an explicit empty `--branches=` still fails) and `--local-owners-dir` may point to a local checkout.
+
+See [docs/workflows.md](workflows.md) for environment secret isolation, branch matching patterns, and sweep triggers.

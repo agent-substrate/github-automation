@@ -1,0 +1,1133 @@
+// Copyright 2026 The Agent Substrate Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package ownerscheck evaluates OWNERS approval requirements for PRs and merge groups
+package ownerscheck
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+
+	gh "github.com/agent-substrate/github-automation/internal/github"
+	"github.com/agent-substrate/github-automation/internal/owners"
+)
+
+const (
+	DefaultCheckName     = "owners"
+	DefaultHoldLabel     = "DO NOT MERGE"
+	evaluatingTitle      = "Evaluating OWNERS"
+	mergeQueueRefPrefix  = "heads/gh-readonly-queue/"
+	sweepInProgressGrace = 10 * time.Minute
+	maxCheckSummaryBytes = 60000
+	summaryTruncSuffix   = "\n\n... (truncated)"
+)
+
+// PRClient is the minimal read interface required to evaluate one pull request
+type PRClient interface {
+	owners.RepoReader
+	GetPullRequest(ctx context.Context, owner, repo string, number int) (*gh.PullRequest, error)
+	ListPullRequestFiles(ctx context.Context, owner, repo string, number int) ([]gh.PullRequestFile, error)
+	ListPullRequestReviews(ctx context.Context, owner, repo string, number int) ([]gh.Review, error)
+	LatestBaseRefChangedAt(ctx context.Context, owner, repo string, number int) (time.Time, error)
+}
+
+// Client is the subset of GitHub API calls used by owners-check
+type Client interface {
+	PRClient
+	ListOpenPullRequests(ctx context.Context, owner, repo string, updatedSince time.Time) ([]gh.OpenPullRequestSummary, error)
+	ListOpenPullRequestsByHeadSHA(ctx context.Context, owner, repo, headSHA string) ([]int, error)
+	ListMatchingRefs(ctx context.Context, owner, repo, prefix string) ([]gh.GitRef, error)
+	ListCheckRunsForRef(ctx context.Context, owner, repo, ref, checkName string, appID int64) ([]gh.CheckRun, error)
+	CreateCheckRun(ctx context.Context, owner, repo string, req gh.CheckRunRequest) (*gh.CheckRun, error)
+	UpdateCheckRun(ctx context.Context, owner, repo string, checkRunID int64, req gh.CheckRunRequest) (*gh.CheckRun, error)
+	CompareCommits(ctx context.Context, owner, repo, base, head string) (*gh.Comparison, error)
+	GetCommitFiles(ctx context.Context, owner, repo, sha string) ([]gh.PullRequestFile, error)
+	ListMergeQueueEntries(ctx context.Context, owner, repo, branch string) ([]gh.MergeQueueEntry, error)
+}
+
+// Options configures an owners-check run
+type Options struct {
+	Owner          string
+	Repo           string
+	CheckName      string
+	OwnersAppID    int64 // optional GitHub App ID filter used during sweep dedup/freshness checks
+	HoldLabel      string
+	PRNumber       int
+	HeadSHA        string
+	BaseRef        string
+	ManagedBases   []string // optional path.Match branch patterns with optional "!" exclusions; empty includes all open PRs at head SHA
+	MergeGroupHead string
+	LocalOwnersDir string // allowed only when DryRun is true
+	DryRun         bool
+	nowFn          func() time.Time
+}
+
+// ValidApproval records an approving review that passed all checks
+type ValidApproval struct {
+	Login    string
+	UserID   int64
+	ReviewID int64
+}
+
+// SkippedReview records a review that did not count and why
+type SkippedReview struct {
+	Login    string
+	ReviewID int64
+	Reason   string
+}
+
+// UncoveredPath records a changed file lacking an eligible approver
+type UncoveredPath struct {
+	Path      string
+	Approvers []string
+}
+
+// PRDecision holds the full OWNERS evaluation trace for one PR
+type PRDecision struct {
+	PRNumber       int
+	BaseRef        string
+	BaseSHA        string
+	HeadSHA        string
+	Approved       bool
+	Held           bool
+	ValidApprovals []ValidApproval
+	SkippedReviews []SkippedReview
+	Uncovered      []UncoveredPath
+	PathsChecked   int
+	ErrorMessage   string
+}
+
+// Result holds the outcome across one or more evaluated PRs
+type Result struct {
+	TargetSHA   string
+	Approved    bool
+	Title       string
+	Summary     string
+	Decisions   []PRDecision
+	Published   bool
+	SkippedNoPR bool
+}
+
+// Run evaluates OWNERS for a PR (across all open PRs sharing its head SHA), HeadSHA, or merge_group
+func Run(ctx context.Context, client Client, opts Options) (*Result, error) {
+	return runInternal(ctx, client, opts, false, nil, time.Time{})
+}
+
+type markInProgressError struct {
+	err error
+}
+
+func (e *markInProgressError) Error() string { return e.err.Error() }
+func (e *markInProgressError) Unwrap() error { return e.err }
+
+type snapshotDriftError struct {
+	msg string
+}
+
+func (e *snapshotDriftError) Error() string { return e.msg }
+
+func runInternal(ctx context.Context, client Client, opts Options, skipUnchanged bool, candidatePRNums []int, evalStartedAt time.Time) (*Result, error) {
+	if opts.LocalOwnersDir != "" && !opts.DryRun {
+		return nil, fmt.Errorf("local-owners-dir is only allowed with --dry-run=true")
+	}
+	if len(opts.ManagedBases) > 0 {
+		if err := ValidateBranchPatterns(opts.ManagedBases); err != nil {
+			return nil, err
+		}
+	}
+	if opts.CheckName == "" {
+		opts.CheckName = DefaultCheckName
+	}
+	if opts.HoldLabel == "" {
+		opts.HoldLabel = DefaultHoldLabel
+	}
+
+	now := time.Now
+	if opts.nowFn != nil {
+		now = opts.nowFn
+	}
+	targetSHA := opts.MergeGroupHead
+	if targetSHA == "" {
+		targetSHA = opts.HeadSHA
+	}
+	var inProgressID int64
+	markInProgress := func(sha string) error {
+		if opts.DryRun || skipUnchanged || inProgressID != 0 || sha == "" {
+			return nil
+		}
+		initialStatus := "queued"
+		if opts.MergeGroupHead != "" {
+			initialStatus = "in_progress"
+		}
+		targetSHA = sha
+		cr, err := client.CreateCheckRun(ctx, opts.Owner, opts.Repo, gh.CheckRunRequest{
+			Name:      opts.CheckName,
+			HeadSHA:   sha,
+			Status:    initialStatus,
+			StartedAt: now().UTC().Format(time.RFC3339),
+			Output: gh.CheckRunOutput{
+				Title:   evaluatingTitle,
+				Summary: "Evaluating OWNERS approvals.",
+			},
+		})
+		if err != nil {
+			return &markInProgressError{err: fmt.Errorf("failed to create initial %q check run (%s) on %s: %w", opts.CheckName, initialStatus, sha, err)}
+		}
+		if cr == nil || cr.ID <= 0 {
+			return &markInProgressError{err: fmt.Errorf("failed to create initial %q check run (%s) on %s: empty check run ID", opts.CheckName, initialStatus, sha)}
+		}
+		inProgressID = cr.ID
+		return nil
+	}
+
+	if skipUnchanged && evalStartedAt.IsZero() {
+		evalStartedAt = now()
+	}
+
+	var (
+		res       *Result
+		snapshots []*gh.PullRequest
+		err       error
+	)
+	switch {
+	case opts.MergeGroupHead != "":
+		if err = markInProgress(opts.MergeGroupHead); err != nil {
+			return nil, err
+		}
+		res, err = runMergeGroupWithRetry(ctx, client, opts)
+	case opts.PRNumber > 0:
+		res, snapshots, targetSHA, err = runFromPR(ctx, client, opts, markInProgress)
+	case opts.HeadSHA != "":
+		res, snapshots, err = runByHeadSHA(ctx, client, opts, opts.HeadSHA, nil, candidatePRNums, markInProgress)
+	default:
+		return nil, fmt.Errorf("one of pr, head-sha, or merge-group-head is required")
+	}
+
+	if err == nil && len(snapshots) > 1 {
+		err = reverifySnapshots(ctx, client, opts.Owner, opts.Repo, opts.HoldLabel, snapshots)
+	}
+
+	if err != nil {
+		var mpErr *markInProgressError
+		if errors.As(err, &mpErr) {
+			return nil, err
+		}
+		if !opts.DryRun && targetSHA != "" {
+			failTitle := "OWNERS check failed closed"
+			failSummary := truncateSummary(fmt.Sprintf("Failed to evaluate OWNERS: %v", err))
+			if skipUnchanged && shouldSkipSweepPublish(ctx, client, opts, targetSHA, "completed", "failure", failTitle, failSummary, evalStartedAt, now()) {
+				return nil, err
+			}
+			pubErr := finishCheckRun(ctx, client, opts, inProgressID, gh.CheckRunRequest{
+				Name:       opts.CheckName,
+				HeadSHA:    targetSHA,
+				Status:     "completed",
+				Conclusion: "failure",
+				Output: gh.CheckRunOutput{
+					Title:   failTitle,
+					Summary: failSummary,
+				},
+			})
+			if pubErr != nil {
+				return nil, errors.Join(err, fmt.Errorf("failed to publish fail-closed %q check run on %s: %w", opts.CheckName, targetSHA, pubErr))
+			}
+		}
+		return nil, err
+	}
+
+	if res.SkippedNoPR || opts.DryRun || res.TargetSHA == "" {
+		return res, nil
+	}
+
+	status := "completed"
+	conclusion := "failure"
+	var startedAt string
+	if res.Approved {
+		conclusion = "success"
+	} else if opts.MergeGroupHead == "" {
+		// PR-head waiting and held states stay queued so GitHub rolls them up as pending on the PR list.
+		status = "queued"
+		conclusion = ""
+		if inProgressID > 0 {
+			startedAt = now().UTC().Format(time.RFC3339)
+		}
+	}
+	if skipUnchanged && shouldSkipSweepPublish(ctx, client, opts, res.TargetSHA, status, conclusion, res.Title, res.Summary, evalStartedAt, now()) {
+		return res, nil
+	}
+	err = finishCheckRun(ctx, client, opts, inProgressID, gh.CheckRunRequest{
+		Name:       opts.CheckName,
+		HeadSHA:    res.TargetSHA,
+		Status:     status,
+		Conclusion: conclusion,
+		StartedAt:  startedAt,
+		Output: gh.CheckRunOutput{
+			Title:   res.Title,
+			Summary: res.Summary,
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to publish %q check run on %s: %w", opts.CheckName, res.TargetSHA, err)
+	}
+	res.Published = true
+	return res, nil
+}
+
+func finishCheckRun(ctx context.Context, client Client, opts Options, checkRunID int64, req gh.CheckRunRequest) error {
+	req.Output.Summary = truncateSummary(req.Output.Summary)
+	if checkRunID > 0 {
+		_, err := client.UpdateCheckRun(ctx, opts.Owner, opts.Repo, checkRunID, req)
+		return err
+	}
+	_, err := client.CreateCheckRun(ctx, opts.Owner, opts.Repo, req)
+	return err
+}
+
+// IsEvaluatingCheckRun reports whether r is an in-flight OWNERS evaluation rather than a resting queued state
+func IsEvaluatingCheckRun(r gh.CheckRun) bool {
+	switch r.Status {
+	case "in_progress", "pending", "waiting", "requested":
+		return true
+	case "queued":
+		return r.Output.Title == evaluatingTitle
+	default:
+		return false
+	}
+}
+
+func shouldSkipSweepPublish(ctx context.Context, client Client, opts Options, targetSHA, status, conclusion, title, summary string, evalStartedAt, now time.Time) bool {
+	runs, err := client.ListCheckRunsForRef(ctx, opts.Owner, opts.Repo, targetSHA, opts.CheckName, opts.OwnersAppID)
+	if err != nil {
+		return false
+	}
+	return matchesOrSupersedesLatest(runs, opts.CheckName, opts.OwnersAppID, status, conclusion, title, truncateSummary(summary), evalStartedAt, now)
+}
+
+func matchesOrSupersedesLatest(runs []gh.CheckRun, checkName string, filterAppID int64, status, conclusion, title, summary string, evalStartedAt, now time.Time) bool {
+	if filterAppID <= 0 {
+		return false
+	}
+	var latest *gh.CheckRun
+	for i := range runs {
+		r := &runs[i]
+		if r.Name != checkName || r.App == nil || r.App.ID != filterAppID {
+			continue
+		}
+		if latest == nil || r.ID > latest.ID {
+			latest = r
+		}
+	}
+	if latest == nil {
+		return false
+	}
+	if IsEvaluatingCheckRun(*latest) && !latest.StartedAt.IsZero() && now.Sub(latest.StartedAt) < sweepInProgressGrace {
+		return true
+	}
+	if !evalStartedAt.IsZero() && (latest.StartedAt.After(evalStartedAt) || latest.CompletedAt.After(evalStartedAt)) {
+		return true
+	}
+	return latest.Status == status &&
+		latest.Conclusion == conclusion &&
+		latest.Output.Title == title &&
+		latest.Output.Summary == summary
+}
+
+// ValidateBranchPatterns checks branch patterns using path.Match syntax.
+// Entries starting with "!" exclude matching branches; "*" does not cross "/".
+func ValidateBranchPatterns(patterns []string) error {
+	includes := 0
+	for _, raw := range patterns {
+		if raw == "" {
+			return fmt.Errorf("branch pattern must not be empty")
+		}
+		if strings.IndexFunc(raw, unicode.IsSpace) >= 0 {
+			return fmt.Errorf("branch pattern %q must not contain whitespace", raw)
+		}
+		pat, excluded := strings.CutPrefix(raw, "!")
+		if excluded {
+			if pat == "" {
+				return fmt.Errorf("branch exclude pattern %q must not be empty", raw)
+			}
+			if strings.HasPrefix(pat, "!") {
+				return fmt.Errorf("branch pattern %q must not start with double '!'", raw)
+			}
+		}
+		if _, err := path.Match(pat, ""); err != nil {
+			return fmt.Errorf("invalid branch pattern %q: %w", raw, err)
+		}
+		if !excluded {
+			includes++
+		}
+	}
+	if includes == 0 {
+		return fmt.Errorf("branch patterns must contain at least one include pattern")
+	}
+	return nil
+}
+
+// MatchBranch reports whether branch matches at least one include pattern and no exclude pattern.
+func MatchBranch(branch string, patterns []string) bool {
+	included := false
+	for _, raw := range patterns {
+		if raw == "" || raw == "!" || strings.HasPrefix(raw, "!!") || strings.IndexFunc(raw, unicode.IsSpace) >= 0 {
+			return false
+		}
+		pat, excluded := strings.CutPrefix(raw, "!")
+		matched, err := path.Match(pat, branch)
+		if err != nil {
+			return false
+		}
+		if excluded {
+			if matched {
+				return false
+			}
+			continue
+		}
+		if matched {
+			included = true
+		}
+	}
+	return included
+}
+
+func isManagedBase(baseRef string, managedBases []string) bool {
+	return len(managedBases) == 0 || MatchBranch(baseRef, managedBases)
+}
+
+// RunSweep re-evaluates recently updated open PRs grouped by head SHA, skipping unchanged check runs.
+// Requires opts.OwnersAppID > 0 unless opts.DryRun is true.
+func RunSweep(ctx context.Context, client Client, opts Options, since time.Duration) ([]*Result, error) {
+	if !opts.DryRun && opts.OwnersAppID <= 0 {
+		return nil, fmt.Errorf("owners-app-id must be > 0 when sweep is enabled without dry-run")
+	}
+	if len(opts.ManagedBases) > 0 {
+		if err := ValidateBranchPatterns(opts.ManagedBases); err != nil {
+			return nil, err
+		}
+	}
+	now := time.Now
+	if opts.nowFn != nil {
+		now = opts.nowFn
+	}
+	listStartedAt := now()
+	var cutoff time.Time
+	if since > 0 {
+		cutoff = listStartedAt.UTC().Add(-since)
+	}
+	openPRs, err := client.ListOpenPullRequests(ctx, opts.Owner, opts.Repo, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	shaOrder := make([]string, 0, len(openPRs))
+	candidatesBySHA := make(map[string][]int, len(openPRs))
+	for _, p := range openPRs {
+		if !isManagedBase(p.BaseRefName, opts.ManagedBases) {
+			continue
+		}
+		key := strings.ToLower(p.HeadRefOID)
+		if key == "" {
+			continue
+		}
+		if _, seen := candidatesBySHA[key]; !seen {
+			shaOrder = append(shaOrder, p.HeadRefOID)
+		}
+		candidatesBySHA[key] = append(candidatesBySHA[key], p.Number)
+	}
+	var (
+		results []*Result
+		errs    []error
+	)
+	for _, headSHA := range shaOrder {
+		perOpts := opts
+		perOpts.PRNumber = 0
+		perOpts.HeadSHA = headSHA
+		var (
+			candidates    []int
+			evalStartedAt time.Time
+		)
+		if since == 0 {
+			// full sweep reuses the open-PR snapshot from listStartedAt, so anchor freshness there
+			candidates = candidatesBySHA[strings.ToLower(headSHA)]
+			evalStartedAt = listStartedAt
+		}
+		res, err := runInternal(ctx, client, perOpts, true, candidates, evalStartedAt)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("head SHA %s: %w", headSHA, err))
+			continue
+		}
+		results = append(results, res)
+	}
+	return results, errors.Join(errs...)
+}
+
+func runFromPR(ctx context.Context, client Client, opts Options, markInProgress func(string) error) (*Result, []*gh.PullRequest, string, error) {
+	pr, err := client.GetPullRequest(ctx, opts.Owner, opts.Repo, opts.PRNumber)
+	if err != nil {
+		return nil, nil, opts.HeadSHA, fmt.Errorf("failed to get PR #%d: %w", opts.PRNumber, err)
+	}
+	if opts.HeadSHA != "" && !strings.EqualFold(pr.Head.SHA, opts.HeadSHA) {
+		return &Result{
+			TargetSHA:   opts.HeadSHA,
+			SkippedNoPR: true,
+			Title:       fmt.Sprintf("PR #%d head SHA moved from %s to %s", pr.Number, shortSHA(opts.HeadSHA), shortSHA(pr.Head.SHA)),
+		}, nil, "", nil
+	}
+	targetSHA := pr.Head.SHA
+	var seed *gh.PullRequest
+	if pr.State == "open" && isManagedBase(pr.Base.Ref, opts.ManagedBases) {
+		seed = pr
+	}
+	res, snapshots, err := runByHeadSHA(ctx, client, opts, targetSHA, seed, nil, markInProgress)
+	return res, snapshots, targetSHA, err
+}
+
+func isActiveMergeQueueHead(ctx context.Context, client Client, owner, repo, headSHA string) (bool, error) {
+	refs, err := client.ListMatchingRefs(ctx, owner, repo, mergeQueueRefPrefix)
+	if err != nil {
+		return false, err
+	}
+	for _, ref := range refs {
+		if ref.Object.SHA != "" && strings.EqualFold(ref.Object.SHA, headSHA) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func runByHeadSHA(ctx context.Context, client Client, opts Options, headSHA string, seedPR *gh.PullRequest, candidatePRNums []int, markInProgress func(string) error) (*Result, []*gh.PullRequest, error) {
+	var (
+		prNums []int
+		err    error
+	)
+	if candidatePRNums != nil {
+		prNums = slices.Clone(candidatePRNums)
+	} else {
+		prNums, err = client.ListOpenPullRequestsByHeadSHA(ctx, opts.Owner, opts.Repo, headSHA)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if seedPR != nil && !slices.Contains(prNums, seedPR.Number) {
+		prNums = append(prNums, seedPR.Number)
+	}
+	if len(prNums) == 0 {
+		return &Result{TargetSHA: headSHA, SkippedNoPR: true, Title: "No open PRs match head SHA"}, nil, nil
+	}
+	slices.Sort(prNums)
+	prNums = slices.Compact(prNums)
+
+	matched := make([]*gh.PullRequest, 0, len(prNums))
+	for _, num := range prNums {
+		var pr *gh.PullRequest
+		if seedPR != nil && num == seedPR.Number {
+			pr = seedPR
+		} else {
+			pr, err = client.GetPullRequest(ctx, opts.Owner, opts.Repo, num)
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to get PR #%d: %w", num, err)
+			}
+		}
+		if pr.State != "open" || !strings.EqualFold(pr.Head.SHA, headSHA) {
+			continue
+		}
+		if !isManagedBase(pr.Base.Ref, opts.ManagedBases) {
+			continue
+		}
+		matched = append(matched, pr)
+	}
+	if len(matched) == 0 {
+		return &Result{TargetSHA: headSHA, SkippedNoPR: true, Title: "No open PRs match head SHA"}, nil, nil
+	}
+	if !opts.DryRun {
+		active, err := isActiveMergeQueueHead(ctx, client, opts.Owner, opts.Repo, headSHA)
+		if err != nil {
+			return nil, nil, err
+		}
+		if active {
+			return &Result{TargetSHA: headSHA, SkippedNoPR: true, Title: "Head SHA is an active merge queue entry"}, nil, nil
+		}
+	}
+	if err := markInProgress(headSHA); err != nil {
+		return nil, nil, err
+	}
+
+	decisions := make([]PRDecision, 0, len(matched))
+	snapshots := make([]*gh.PullRequest, 0, len(matched))
+	for _, pr := range matched {
+		dec, _, snap, err := evaluatePRWithRetry(ctx, client, opts, pr, "")
+		if err != nil {
+			return nil, nil, err
+		}
+		decisions = append(decisions, dec)
+		snapshots = append(snapshots, snap)
+	}
+	return buildResult(headSHA, opts.HoldLabel, decisions, true), snapshots, nil
+}
+
+func runMergeGroupWithRetry(ctx context.Context, client Client, opts Options) (*Result, error) {
+	if opts.BaseRef == "" {
+		return nil, fmt.Errorf("base-ref is required for merge_group evaluation")
+	}
+	baseBranch := strings.TrimPrefix(opts.BaseRef, "refs/heads/")
+	for attempt := 0; attempt < 2; attempt++ {
+		res, liveBaseSHA, ancestorMerged, err := runMergeGroup(ctx, client, opts, baseBranch)
+		if err == nil {
+			return res, nil
+		}
+		if attempt == 0 && ancestorMerged {
+			newBaseSHA, baseErr := client.GetBranchHeadSHA(ctx, opts.Owner, opts.Repo, baseBranch)
+			if baseErr == nil && newBaseSHA != "" && !strings.EqualFold(newBaseSHA, liveBaseSHA) {
+				continue
+			}
+		}
+		return nil, err
+	}
+	return nil, fmt.Errorf("merge group evaluation exhausted retries")
+}
+
+func prIsMerged(ctx context.Context, client PRClient, owner, repo string, number int) bool {
+	pr, err := client.GetPullRequest(ctx, owner, repo, number)
+	return err == nil && pr.State != "open" && pr.Merged
+}
+
+func runMergeGroup(ctx context.Context, client Client, opts Options, baseBranch string) (*Result, string, bool, error) {
+	// list queue entries before resolving branch head so an entry merging mid-check drops out of compare
+	entries, err := client.ListMergeQueueEntries(ctx, opts.Owner, opts.Repo, baseBranch)
+	if err != nil {
+		return nil, "", false, err
+	}
+	liveBaseSHA, err := client.GetBranchHeadSHA(ctx, opts.Owner, opts.Repo, baseBranch)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("failed to resolve branch %q head: %w", baseBranch, err)
+	}
+	if liveBaseSHA == "" {
+		return nil, "", false, fmt.Errorf("branch %q resolved to empty sha", baseBranch)
+	}
+
+	cmp, err := client.CompareCommits(ctx, opts.Owner, opts.Repo, liveBaseSHA, opts.MergeGroupHead)
+	if err != nil {
+		return nil, liveBaseSHA, false, fmt.Errorf("failed to compare merge group %s...%s: %w", liveBaseSHA, opts.MergeGroupHead, err)
+	}
+	if cmp.Status != "ahead" || len(cmp.Commits) == 0 {
+		return nil, liveBaseSHA, false, fmt.Errorf("unexpected merge group comparison status %q with %d commits", cmp.Status, len(cmp.Commits))
+	}
+	if cmp.TotalCommits != len(cmp.Commits) {
+		return nil, liveBaseSHA, false, fmt.Errorf("merge group has %d commits but compare returned %d; failing closed", cmp.TotalCommits, len(cmp.Commits))
+	}
+	tipSHA := cmp.Commits[len(cmp.Commits)-1].SHA
+	if !strings.EqualFold(tipSHA, opts.MergeGroupHead) {
+		return nil, liveBaseSHA, false, fmt.Errorf("merge group compare tip %s does not match head %s; failing closed", tipSHA, opts.MergeGroupHead)
+	}
+
+	byHeadCommit := make(map[string]gh.MergeQueueEntry, len(entries))
+	for _, e := range entries {
+		if e.HeadCommitOID == "" {
+			continue
+		}
+		key := strings.ToLower(e.HeadCommitOID)
+		if prev, exists := byHeadCommit[key]; exists && prev.PRNumber != e.PRNumber {
+			return nil, liveBaseSHA, false, fmt.Errorf("duplicate merge queue head commit %s for PRs #%d and #%d; failing closed", e.HeadCommitOID, prev.PRNumber, e.PRNumber)
+		}
+		byHeadCommit[key] = e
+	}
+
+	seenPRs := make(map[int]struct{}, len(cmp.Commits))
+	decisions := make([]PRDecision, 0, len(cmp.Commits))
+	snapshots := make([]*gh.PullRequest, 0, len(cmp.Commits))
+	expectedParent := liveBaseSHA
+	for _, commit := range cmp.Commits {
+		isTip := strings.EqualFold(commit.SHA, opts.MergeGroupHead)
+		entry, ok := byHeadCommit[strings.ToLower(commit.SHA)]
+		if !ok || entry.PRNumber == 0 {
+			return nil, liveBaseSHA, false, fmt.Errorf("unmapped commit %s in merge group %s...%s; failing closed", commit.SHA, liveBaseSHA, opts.MergeGroupHead)
+		}
+		if len(commit.Parents) != 1 || commit.Parents[0].SHA == "" {
+			return nil, liveBaseSHA, false, fmt.Errorf("merge group commit %s has %d parents, expected 1 squash parent; failing closed", commit.SHA, len(commit.Parents))
+		}
+		parentSHA := commit.Parents[0].SHA
+		if !strings.EqualFold(parentSHA, expectedParent) {
+			return nil, liveBaseSHA, false, fmt.Errorf("merge group commit %s parent %s does not match expected parent %s; failing closed", commit.SHA, parentSHA, expectedParent)
+		}
+		expectedParent = commit.SHA
+		if _, dup := seenPRs[entry.PRNumber]; dup {
+			return nil, liveBaseSHA, false, fmt.Errorf("queued PR #%d appeared on multiple merge group commits; failing closed", entry.PRNumber)
+		}
+		seenPRs[entry.PRNumber] = struct{}{}
+
+		pr, err := client.GetPullRequest(ctx, opts.Owner, opts.Repo, entry.PRNumber)
+		if err != nil {
+			return nil, liveBaseSHA, false, fmt.Errorf("failed to get queued PR #%d: %w", entry.PRNumber, err)
+		}
+		if pr.State != "open" {
+			return nil, liveBaseSHA, !isTip && pr.Merged, fmt.Errorf("queued PR #%d is %s, expected open", pr.Number, pr.State)
+		}
+		if !strings.EqualFold(pr.Head.SHA, entry.PRHeadRefOID) {
+			return nil, liveBaseSHA, false, fmt.Errorf("queued PR #%d head SHA %s does not match merge queue entry %s", pr.Number, pr.Head.SHA, entry.PRHeadRefOID)
+		}
+		if pr.Base.Ref != baseBranch {
+			return nil, liveBaseSHA, false, fmt.Errorf("queued PR #%d base %q does not match merge group branch %q", pr.Number, pr.Base.Ref, baseBranch)
+		}
+
+		dec, evaluatedPaths, snap, err := evaluatePRWithRetry(ctx, client, opts, pr, parentSHA)
+		if err != nil {
+			var driftErr *snapshotDriftError
+			mergedAncestor := !isTip && errors.As(err, &driftErr) && prIsMerged(ctx, client, opts.Owner, opts.Repo, pr.Number)
+			return nil, liveBaseSHA, mergedAncestor, err
+		}
+		commitFiles := commit.Files
+		if commitFiles == nil {
+			commitFiles, err = client.GetCommitFiles(ctx, opts.Owner, opts.Repo, commit.SHA)
+			if err != nil {
+				return nil, liveBaseSHA, false, fmt.Errorf("failed to list files for merge group commit %s: %w", commit.SHA, err)
+			}
+		}
+		if len(commitFiles) >= gh.MaxPRFiles {
+			return nil, liveBaseSHA, false, fmt.Errorf("merge group commit %s touches %d files (at or above %d cap); failing closed", commit.SHA, len(commitFiles), gh.MaxPRFiles)
+		}
+		commitPaths, _, err := collectValidatedPaths(commitFiles)
+		if err != nil {
+			return nil, liveBaseSHA, false, fmt.Errorf("invalid file path in merge group commit %s: %w", commit.SHA, err)
+		}
+		for _, p := range commitPaths {
+			if _, ok := evaluatedPaths[p]; !ok {
+				return nil, liveBaseSHA, false, fmt.Errorf("merge group commit %s for PR #%d modifies %q outside evaluated PR paths; failing closed", commit.SHA, pr.Number, p)
+			}
+		}
+
+		decisions = append(decisions, dec)
+		snapshots = append(snapshots, snap)
+	}
+
+	if len(snapshots) > 1 {
+		for i, before := range snapshots {
+			after, err := client.GetPullRequest(ctx, opts.Owner, opts.Repo, before.Number)
+			if err != nil {
+				return nil, liveBaseSHA, false, fmt.Errorf("failed to re-fetch PR #%d: %w", before.Number, err)
+			}
+			if err := verifyPRSnapshot(before, after, opts.HoldLabel); err != nil {
+				isTip := i == len(snapshots)-1
+				return nil, liveBaseSHA, !isTip && after.State != "open" && after.Merged, err
+			}
+		}
+	}
+
+	return buildResult(opts.MergeGroupHead, opts.HoldLabel, decisions, false), liveBaseSHA, false, nil
+}
+
+func collectValidatedPaths(files []gh.PullRequestFile) ([]string, map[string]struct{}, error) {
+	pathSet := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		if f.Filename == "" {
+			return nil, nil, fmt.Errorf("file entry has empty filename")
+		}
+		clean, err := owners.CleanPath(f.Filename)
+		if err != nil {
+			return nil, nil, err
+		}
+		pathSet[clean] = struct{}{}
+		// require OWNERS coverage on both old and new paths for renames
+		if f.PreviousFilename != "" {
+			prev, err := owners.CleanPath(f.PreviousFilename)
+			if err != nil {
+				return nil, nil, err
+			}
+			pathSet[prev] = struct{}{}
+		}
+	}
+	paths := make([]string, 0, len(pathSet))
+	for p := range pathSet {
+		paths = append(paths, p)
+	}
+	slices.Sort(paths)
+	return paths, pathSet, nil
+}
+
+func verifyPRSnapshot(before, after *gh.PullRequest, holdLabel string) error {
+	switch {
+	case after.State != before.State:
+		return &snapshotDriftError{msg: fmt.Sprintf("PR #%d state changed from %q to %q during evaluation", before.Number, before.State, after.State)}
+	case !strings.EqualFold(after.Head.SHA, before.Head.SHA):
+		return &snapshotDriftError{msg: fmt.Sprintf("PR #%d head SHA changed from %s to %s during evaluation", before.Number, before.Head.SHA, after.Head.SHA)}
+	case after.Base.Ref != before.Base.Ref:
+		return &snapshotDriftError{msg: fmt.Sprintf("PR #%d base ref changed from %q to %q during evaluation", before.Number, before.Base.Ref, after.Base.Ref)}
+	case after.ChangedFiles != before.ChangedFiles:
+		return &snapshotDriftError{msg: fmt.Sprintf("PR #%d changed file count changed from %d to %d during evaluation", before.Number, before.ChangedFiles, after.ChangedFiles)}
+	case after.Commits != before.Commits:
+		return &snapshotDriftError{msg: fmt.Sprintf("PR #%d commit count changed from %d to %d during evaluation", before.Number, before.Commits, after.Commits)}
+	case holdLabel != "" && after.HasLabel(holdLabel) != before.HasLabel(holdLabel):
+		return &snapshotDriftError{msg: fmt.Sprintf("PR #%d hold label %q changed during evaluation", before.Number, holdLabel)}
+	}
+	return nil
+}
+
+func evaluatePRWithRetry(ctx context.Context, client PRClient, opts Options, pr *gh.PullRequest, ownersSHA string) (PRDecision, map[string]struct{}, *gh.PullRequest, error) {
+	dec, pathSet, err := evaluatePRWithOpts(ctx, client, opts, pr, ownersSHA)
+	var driftErr *snapshotDriftError
+	if err == nil || !errors.As(err, &driftErr) {
+		return dec, pathSet, pr, err
+	}
+	fresh, fetchErr := client.GetPullRequest(ctx, opts.Owner, opts.Repo, pr.Number)
+	if fetchErr != nil {
+		return dec, nil, pr, fmt.Errorf("failed to re-fetch PR #%d after drift: %w", pr.Number, fetchErr)
+	}
+	if fresh.State != "open" || !strings.EqualFold(fresh.Head.SHA, pr.Head.SHA) || fresh.Base.Ref != pr.Base.Ref {
+		return dec, nil, pr, err
+	}
+	dec, pathSet, err = evaluatePRWithOpts(ctx, client, opts, fresh, ownersSHA)
+	return dec, pathSet, fresh, err
+}
+
+func reverifySnapshots(ctx context.Context, client PRClient, owner, repo, holdLabel string, snapshots []*gh.PullRequest) error {
+	for _, before := range snapshots {
+		after, err := client.GetPullRequest(ctx, owner, repo, before.Number)
+		if err != nil {
+			return fmt.Errorf("failed to re-fetch PR #%d: %w", before.Number, err)
+		}
+		if err := verifyPRSnapshot(before, after, holdLabel); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EvaluatePR evaluates OWNERS coverage for one open pull request against live base_ref OWNERS
+func EvaluatePR(ctx context.Context, client PRClient, owner, repo string, pr *gh.PullRequest, holdLabel string) (PRDecision, error) {
+	dec, _, _, err := evaluatePRWithRetry(ctx, client, Options{Owner: owner, Repo: repo, HoldLabel: holdLabel}, pr, "")
+	return dec, err
+}
+
+func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *gh.PullRequest, ownersSHA string) (PRDecision, map[string]struct{}, error) {
+	owner, repo, holdLabel := opts.Owner, opts.Repo, opts.HoldLabel
+	dec := PRDecision{
+		PRNumber: pr.Number,
+		BaseRef:  pr.Base.Ref,
+		HeadSHA:  pr.Head.SHA,
+	}
+
+	if pr.User.ID <= 0 {
+		return dec, nil, fmt.Errorf("PR #%d has invalid author ID %d; failing closed", pr.Number, pr.User.ID)
+	}
+	if pr.ChangedFiles >= gh.MaxPRFiles {
+		return dec, nil, fmt.Errorf("PR #%d reports %d changed files (at or above %d cap); failing closed", pr.Number, pr.ChangedFiles, gh.MaxPRFiles)
+	}
+	files, err := client.ListPullRequestFiles(ctx, owner, repo, pr.Number)
+	if err != nil {
+		return dec, nil, fmt.Errorf("failed to list files for PR #%d: %w", pr.Number, err)
+	}
+	if len(files) >= gh.MaxPRFiles {
+		return dec, nil, fmt.Errorf("PR #%d returned %d files (at or above %d cap); failing closed", pr.Number, len(files), gh.MaxPRFiles)
+	}
+	if len(files) != pr.ChangedFiles {
+		return dec, nil, fmt.Errorf("PR #%d reports %d changed files but API returned %d; failing closed", pr.Number, pr.ChangedFiles, len(files))
+	}
+
+	paths, pathSet, err := collectValidatedPaths(files)
+	if err != nil {
+		return dec, nil, fmt.Errorf("PR #%d contains invalid file path: %w", pr.Number, err)
+	}
+	dec.PathsChecked = len(paths)
+	// if a PR has zero changed files, still require a root OWNERS approval
+	checkPaths := paths
+	if len(checkPaths) == 0 {
+		checkPaths = []string{"OWNERS"}
+	}
+
+	var (
+		baseSHA string
+		tree    *owners.Tree
+	)
+	switch {
+	case opts.LocalOwnersDir != "":
+		tree, err = owners.LoadFromLocalDir(opts.LocalOwnersDir)
+		baseSHA = "local"
+	case ownersSHA != "":
+		tree, err = owners.LoadFromSHA(ctx, client, owner, repo, ownersSHA, checkPaths)
+		baseSHA = ownersSHA
+	default:
+		baseSHA, tree, err = owners.LoadFromBranch(ctx, client, owner, repo, pr.Base.Ref, checkPaths)
+	}
+	if err != nil {
+		return dec, nil, fmt.Errorf("failed to load OWNERS for branch %q: %w", pr.Base.Ref, err)
+	}
+	dec.BaseSHA = baseSHA
+
+	reviews, err := client.ListPullRequestReviews(ctx, owner, repo, pr.Number)
+	if err != nil {
+		return dec, nil, fmt.Errorf("failed to list reviews for PR #%d: %w", pr.Number, err)
+	}
+
+	lastBaseRefChanged, err := client.LatestBaseRefChangedAt(ctx, owner, repo, pr.Number)
+	if err != nil {
+		return dec, nil, fmt.Errorf("failed to get latest base_ref_changed event for PR #%d: %w", pr.Number, err)
+	}
+
+	after, err := client.GetPullRequest(ctx, owner, repo, pr.Number)
+	if err != nil {
+		return dec, nil, fmt.Errorf("failed to re-fetch PR #%d: %w", pr.Number, err)
+	}
+	if err := verifyPRSnapshot(pr, after, holdLabel); err != nil {
+		return dec, nil, err
+	}
+
+	dec.ValidApprovals, dec.SkippedReviews = evaluateReviews(reviews, pr.Head.SHA, pr.User.ID, lastBaseRefChanged)
+
+	if holdLabel != "" && pr.HasLabel(holdLabel) {
+		dec.Held = true
+	}
+
+	approverSet := make(map[string]struct{}, len(dec.ValidApprovals))
+	for _, a := range dec.ValidApprovals {
+		approverSet[strings.ToLower(a.Login)] = struct{}{}
+	}
+
+	for _, p := range checkPaths {
+		eligible := tree.ApproversForPath(p)
+		covered := false
+		for _, candidate := range eligible {
+			if _, ok := approverSet[candidate]; ok {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			dec.Uncovered = append(dec.Uncovered, UncoveredPath{
+				Path:      p,
+				Approvers: eligible,
+			})
+		}
+	}
+
+	dec.Approved = !dec.Held && len(dec.Uncovered) == 0
+	return dec, pathSet, nil
+}
+
+func evaluateReviews(reviews []gh.Review, headSHA string, prAuthorID int64, lastBaseRefChanged time.Time) ([]ValidApproval, []SkippedReview) {
+	sorted := slices.Clone(reviews)
+	slices.SortFunc(sorted, func(a, b gh.Review) int {
+		if c := strings.Compare(a.SubmittedAt, b.SubmittedAt); c != 0 {
+			return c
+		}
+		if a.ID < b.ID {
+			return -1
+		}
+		if a.ID > b.ID {
+			return 1
+		}
+		return 0
+	})
+
+	// track each reviewer's latest meaningful state (COMMENTED/PENDING don't override)
+	latestByUser := make(map[int64]gh.Review)
+	var userOrder []int64
+	for _, rev := range sorted {
+		if rev.User.ID == 0 {
+			continue
+		}
+		switch strings.ToUpper(rev.State) {
+		case "APPROVED", "CHANGES_REQUESTED", "DISMISSED":
+			if _, seen := latestByUser[rev.User.ID]; !seen {
+				userOrder = append(userOrder, rev.User.ID)
+			}
+			latestByUser[rev.User.ID] = rev
+		}
+	}
+
+	var valid []ValidApproval
+	var skipped []SkippedReview
+	for _, uid := range userOrder {
+		rev := latestByUser[uid]
+		state := strings.ToUpper(rev.State)
+		if state != "APPROVED" {
+			skipped = append(skipped, SkippedReview{
+				Login:    rev.User.Login,
+				ReviewID: rev.ID,
+				Reason:   fmt.Sprintf("latest review state is %s", state),
+			})
+			continue
+		}
+		if strings.EqualFold(rev.User.Type, "Bot") || strings.HasSuffix(strings.ToLower(rev.User.Login), "[bot]") {
+			skipped = append(skipped, SkippedReview{
+				Login:    rev.User.Login,
+				ReviewID: rev.ID,
+				Reason:   "bot reviews are not counted",
+			})
+			continue
+		}
+		if rev.User.ID == prAuthorID {
+			skipped = append(skipped, SkippedReview{
+				Login:    rev.User.Login,
+				ReviewID: rev.ID,
+				Reason:   "self-approval blocked (PR author)",
+			})
+			continue
+		}
+		if !strings.EqualFold(rev.CommitID, headSHA) {
+			skipped = append(skipped, SkippedReview{
+				Login:    rev.User.Login,
+				ReviewID: rev.ID,
+				Reason:   fmt.Sprintf("stale approval on %s (head is %s)", shortSHA(rev.CommitID), shortSHA(headSHA)),
+			})
+			continue
+		}
+		if !lastBaseRefChanged.IsZero() {
+			submittedAt, err := time.Parse(time.RFC3339, rev.SubmittedAt)
+			if err != nil || !submittedAt.After(lastBaseRefChanged) {
+				skipped = append(skipped, SkippedReview{
+					Login:    rev.User.Login,
+					ReviewID: rev.ID,
+					Reason:   "stale approval before base branch change",
+				})
+				continue
+			}
+		}
+		valid = append(valid, ValidApproval{
+			Login:    rev.User.Login,
+			UserID:   rev.User.ID,
+			ReviewID: rev.ID,
+		})
+	}
+	return valid, skipped
+}
+
+func buildResult(targetSHA, holdLabel string, decisions []PRDecision, groupByBase bool) *Result {
+	allApproved := len(decisions) > 0
+	var (
+		approvedByBase map[string]bool
+		heldByBase     map[string]bool
+	)
+	if groupByBase {
+		approvedByBase = make(map[string]bool, len(decisions))
+		heldByBase = make(map[string]bool, len(decisions))
+	}
+	var b strings.Builder
+	for i, d := range decisions {
+		if groupByBase {
+			if d.Held {
+				heldByBase[d.BaseRef] = true
+			}
+			if d.Approved && !d.Held {
+				approvedByBase[d.BaseRef] = true
+			} else if _, exists := approvedByBase[d.BaseRef]; !exists {
+				approvedByBase[d.BaseRef] = false
+			}
+		} else if !d.Approved || d.Held {
+			allApproved = false
+		}
+		if i > 0 {
+			b.WriteString("\n---\n\n")
+		}
+		fmt.Fprintf(&b, "### PR #%d (`%s` @ `%s`, head `%s`)\n\n", d.PRNumber, d.BaseRef, shortSHA(d.BaseSHA), shortSHA(d.HeadSHA))
+		if d.Held {
+			fmt.Fprintf(&b, "- Status: **held** (`%s` label present)\n", holdLabel)
+		} else if d.Approved {
+			fmt.Fprintf(&b, "- Status: **approved** (%d paths covered)\n", d.PathsChecked)
+		} else {
+			fmt.Fprintf(&b, "- Status: **waiting for OWNERS approval** (%d of %d paths uncovered)\n", len(d.Uncovered), d.PathsChecked)
+		}
+
+		if len(d.ValidApprovals) > 0 {
+			parts := make([]string, 0, len(d.ValidApprovals))
+			for _, a := range d.ValidApprovals {
+				parts = append(parts, fmt.Sprintf("`%s` (review %d)", a.Login, a.ReviewID))
+			}
+			fmt.Fprintf(&b, "- Valid approvals: %s\n", strings.Join(parts, ", "))
+		} else {
+			b.WriteString("- Valid approvals: none\n")
+		}
+
+		if len(d.Uncovered) > 0 {
+			b.WriteString("\nUncovered paths:\n")
+			limit := len(d.Uncovered)
+			if limit > 30 {
+				limit = 30
+			}
+			for _, u := range d.Uncovered[:limit] {
+				fmt.Fprintf(&b, "- `%s`: requires one of %s\n", u.Path, formatHandles(u.Approvers))
+			}
+			if len(d.Uncovered) > limit {
+				fmt.Fprintf(&b, "- ... and %d more uncovered paths\n", len(d.Uncovered)-limit)
+			}
+		}
+
+		if len(d.SkippedReviews) > 0 {
+			b.WriteString("\nIgnored reviews:\n")
+			for _, s := range d.SkippedReviews {
+				fmt.Fprintf(&b, "- `%s` (review %d): %s\n", s.Login, s.ReviewID, s.Reason)
+			}
+		}
+	}
+
+	if groupByBase {
+		for base, ok := range approvedByBase {
+			if !ok || heldByBase[base] {
+				allApproved = false
+				break
+			}
+		}
+	}
+
+	title := "All changed paths approved by OWNERS"
+	if !allApproved {
+		title = "Waiting for OWNERS approval"
+		if len(decisions) == 1 && decisions[0].Held {
+			title = "Blocked by hold label"
+		}
+	}
+	return &Result{
+		TargetSHA: targetSHA,
+		Approved:  allApproved,
+		Title:     title,
+		Summary:   truncateSummary(b.String()),
+		Decisions: decisions,
+	}
+}
+
+func truncateSummary(s string) string {
+	if len(s) <= maxCheckSummaryBytes {
+		return s
+	}
+	limit := maxCheckSummaryBytes - len(summaryTruncSuffix)
+	cut := 0
+	for i := range s {
+		if i > limit {
+			break
+		}
+		cut = i
+	}
+	return s[:cut] + summaryTruncSuffix
+}
+
+func formatHandles(handles []string) string {
+	if len(handles) == 0 {
+		return "(none)"
+	}
+	out := make([]string, len(handles))
+	for i, h := range handles {
+		out[i] = "`" + h + "`"
+	}
+	return strings.Join(out, ", ")
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
