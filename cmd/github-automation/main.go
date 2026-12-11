@@ -1,0 +1,544 @@
+// Copyright 2026 The Agent Substrate Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Command github-automation runs PR gate, /retest, OWNERS check, and merge-queue automation
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	gh "github.com/agent-substrate/github-automation/internal/github"
+	"github.com/agent-substrate/github-automation/internal/mergequeue"
+	"github.com/agent-substrate/github-automation/internal/ownerscheck"
+	"github.com/agent-substrate/github-automation/internal/prgate"
+	"github.com/agent-substrate/github-automation/internal/retest"
+)
+
+func main() {
+	if err := run(context.Background(), os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		fmt.Fprintf(os.Stderr, "Failed: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		printUsage(stderr)
+		return errors.New("missing subcommand")
+	}
+	switch args[0] {
+	case "pr-gate":
+		return runPRGate(ctx, args[1:], stdout, stderr)
+	case "retest":
+		return runRetest(ctx, args[1:], stdout, stderr)
+	case "owners-check":
+		return runOwnersCheck(ctx, args[1:], stdout, stderr)
+	case "merge-queue":
+		return runMergeQueue(ctx, args[1:], stdout, stderr)
+	case "-h", "--help", "help":
+		printUsage(stdout)
+		return nil
+	default:
+		printUsage(stderr)
+		return fmt.Errorf("unknown subcommand %q", args[0])
+	}
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage: github-automation <subcommand> [flags]")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Subcommands:")
+	fmt.Fprintln(w, "  pr-gate       enforce ready-for-pr issue gate on a pull request")
+	fmt.Fprintln(w, "  retest        handle /retest and /ok-to-test slash commands on a PR comment")
+	fmt.Fprintln(w, "  owners-check  evaluate OWNERS approvals for a PR, head SHA, or merge group")
+	fmt.Fprintln(w, "  merge-queue   enqueue approved PRs, handle /enqueue comments, or dequeue held/unapproved PRs")
+}
+
+// eventPayload captures the subset of GitHub Actions webhook payloads we read from GITHUB_EVENT_PATH.
+// Reading directly from the event file avoids passing untrusted comment/PR text through a shell.
+type eventPayload struct {
+	Action      string `json:"action"`
+	Before      string `json:"before"`
+	PullRequest *struct {
+		Number int `json:"number"`
+		Head   struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+		Base struct {
+			Ref string `json:"ref"`
+		} `json:"base"`
+	} `json:"pull_request"`
+	Issue *struct {
+		Number      int             `json:"number"`
+		PullRequest json.RawMessage `json:"pull_request"`
+	} `json:"issue"`
+	Comment *struct {
+		Body      string  `json:"body"`
+		CreatedAt string  `json:"created_at"`
+		User      gh.User `json:"user"`
+	} `json:"comment"`
+	WorkflowRun *struct {
+		HeadSHA string `json:"head_sha"`
+	} `json:"workflow_run"`
+	CheckRun *struct {
+		HeadSHA string `json:"head_sha"`
+	} `json:"check_run"`
+	MergeGroup *struct {
+		BaseRef string `json:"base_ref"`
+		HeadSHA string `json:"head_sha"`
+	} `json:"merge_group"`
+}
+
+func loadEventPayload(path string) (*eventPayload, error) {
+	if path == "" {
+		return &eventPayload{}, nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read event file %q: %w", path, err)
+	}
+	var ev eventPayload
+	if err := json.Unmarshal(b, &ev); err != nil {
+		return nil, fmt.Errorf("failed to parse event file %q: %w", path, err)
+	}
+	return &ev, nil
+}
+
+func splitRepo(repo string) (string, string, error) {
+	owner, name, ok := strings.Cut(strings.TrimSpace(repo), "/")
+	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
+		return "", "", fmt.Errorf("invalid repo %q, expected owner/repo", repo)
+	}
+	return owner, name, nil
+}
+
+func envRunID() int64 {
+	v := strings.TrimSpace(os.Getenv("GITHUB_RUN_ID"))
+	if v == "" {
+		return 0
+	}
+	id, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
+}
+
+func splitCSV(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func splitBranchPatterns(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	for i, p := range parts {
+		parts[i] = strings.TrimSpace(p)
+	}
+	return parts
+}
+
+func newGitHubClient() (*gh.Client, error) {
+	var opts []gh.Option
+	if u := strings.TrimSpace(os.Getenv("GITHUB_API_URL")); u != "" {
+		if err := gh.ValidateEndpointURL(u); err != nil {
+			return nil, fmt.Errorf("invalid GITHUB_API_URL: %w", err)
+		}
+		opts = append(opts, gh.WithBaseURL(u))
+	}
+	if u := strings.TrimSpace(os.Getenv("GITHUB_GRAPHQL_URL")); u != "" {
+		if err := gh.ValidateEndpointURL(u); err != nil {
+			return nil, fmt.Errorf("invalid GITHUB_GRAPHQL_URL: %w", err)
+		}
+		opts = append(opts, gh.WithGraphQLURL(u))
+	}
+	return gh.NewClient(os.Getenv("GITHUB_TOKEN"), opts...), nil
+}
+
+func runPRGate(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("pr-gate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	repoFlag := fs.String("repo", os.Getenv("GITHUB_REPOSITORY"), "target owner/repo")
+	eventPath := fs.String("event-path", os.Getenv("GITHUB_EVENT_PATH"), "path to GitHub Actions event JSON")
+	prNum := fs.Int("pr", 0, "pull request number")
+	defaultBranch := fs.String("default-branch", prgate.DefaultBranch, "default branch for OWNERS and cherry-pick validation")
+	requiredLabel := fs.String("required-label", prgate.DefaultRequiredLabel, "label required on linked open issue")
+	exemptLabels := fs.String("exempt-labels", prgate.DefaultExemptLabel, "comma-separated PR labels exempt from issue gate")
+	exemptRootOwners := fs.Bool("exempt-root-owners", true, "exempt root OWNERS approvers from issue gate")
+	localOwnersDir := fs.String("local-owners-dir", "", "local directory with OWNERS files (allowed only with --dry-run=true)")
+	dryRun := fs.Bool("dry-run", true, "report without closing PR or cancelling CI")
+	postComment := fs.Bool("comment", true, "post or update explanatory comment on failing PR")
+	runID := fs.Int64("current-run-id", envRunID(), "current Actions run ID to exclude from cancellation")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	owner, repo, err := splitRepo(*repoFlag)
+	if err != nil {
+		return err
+	}
+	ev, err := loadEventPayload(*eventPath)
+	if err != nil {
+		return err
+	}
+	if *prNum == 0 && ev.PullRequest != nil {
+		*prNum = ev.PullRequest.Number
+	}
+	if *prNum <= 0 {
+		return errors.New("pull request number is required via --pr or event payload")
+	}
+
+	client, err := newGitHubClient()
+	if err != nil {
+		return err
+	}
+	res, err := prgate.Run(ctx, client, prgate.Options{
+		Owner:            owner,
+		Repo:             repo,
+		PRNumber:         *prNum,
+		DefaultBranch:    *defaultBranch,
+		RequiredLabel:    *requiredLabel,
+		ExemptLabels:     splitCSV(*exemptLabels),
+		ExemptRootOwners: *exemptRootOwners,
+		LocalOwnersDir:   *localOwnersDir,
+		DryRun:           *dryRun,
+		PostComment:      *postComment,
+		CurrentRunID:     *runID,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "PR #%d: allowed=%v closed=%v commented=%v cancelled=%v (%s)\n",
+		*prNum, res.Allowed, res.Closed, res.Commented, res.CancelledRunIDs, res.Reason)
+	return nil
+}
+
+func runRetest(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("retest", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	repoFlag := fs.String("repo", os.Getenv("GITHUB_REPOSITORY"), "target owner/repo")
+	eventPath := fs.String("event-path", os.Getenv("GITHUB_EVENT_PATH"), "path to GitHub Actions event JSON")
+	prNum := fs.Int("pr", 0, "pull request number")
+	commentAuthor := fs.String("author", "", "comment author login")
+	commentAuthorID := fs.Int64("author-id", 0, "comment author numeric user ID")
+	commentBody := fs.String("body", "", "comment body text")
+	commentCreatedAt := fs.String("comment-created-at", "", "RFC3339 timestamp when the comment was created")
+	defaultBranch := fs.String("default-branch", retest.DefaultBranch, "default branch for OWNERS lookup")
+	excluded := fs.String("exclude-workflows", strings.Join(retest.DefaultExcludedWorkflows, ","), "comma-separated workflow filenames/names to never rerun")
+	dryRun := fs.Bool("dry-run", false, "evaluate without rerunning or approving jobs")
+	runID := fs.Int64("current-run-id", envRunID(), "current Actions run ID to exclude from rerun")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	owner, repo, err := splitRepo(*repoFlag)
+	if err != nil {
+		return err
+	}
+	ev, err := loadEventPayload(*eventPath)
+	if err != nil {
+		return err
+	}
+	var authorType string
+	if *prNum == 0 && ev.Issue != nil {
+		trimmed := strings.TrimSpace(string(ev.Issue.PullRequest))
+		if trimmed == "" || trimmed == "null" {
+			fmt.Fprintln(stdout, "Ignoring issue comment (not a pull request).")
+			return nil
+		}
+		*prNum = ev.Issue.Number
+	}
+	if ev.Comment != nil {
+		if *commentAuthor == "" {
+			*commentAuthor = ev.Comment.User.Login
+		}
+		if *commentAuthorID == 0 {
+			*commentAuthorID = ev.Comment.User.ID
+		}
+		authorType = ev.Comment.User.Type
+		if *commentBody == "" {
+			*commentBody = ev.Comment.Body
+		}
+		if *commentCreatedAt == "" {
+			*commentCreatedAt = ev.Comment.CreatedAt
+		}
+	}
+	if *prNum <= 0 {
+		return errors.New("pull request number is required via --pr or issue_comment event")
+	}
+	var parsedCreatedAt time.Time
+	if strings.TrimSpace(*commentCreatedAt) != "" {
+		parsedCreatedAt, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(*commentCreatedAt))
+		if err != nil {
+			return fmt.Errorf("invalid comment-created-at %q: %w", *commentCreatedAt, err)
+		}
+	}
+
+	client, err := newGitHubClient()
+	if err != nil {
+		return err
+	}
+	res, err := retest.Run(ctx, client, retest.Options{
+		Owner:             owner,
+		Repo:              repo,
+		PRNumber:          *prNum,
+		CommentAuthor:     *commentAuthor,
+		CommentAuthorID:   *commentAuthorID,
+		CommentAuthorType: authorType,
+		CommentBody:       *commentBody,
+		CommentCreatedAt:  parsedCreatedAt,
+		DefaultBranch:     *defaultBranch,
+		ExcludedWorkflows: splitCSV(*excluded),
+		CurrentRunID:      *runID,
+		DryRun:            *dryRun,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "PR #%d: authorized=%v rerun=%v approved=%v skipped=%q\n",
+		*prNum, res.Authorized, res.RerunIDs, res.ApprovedIDs, res.SkippedCause)
+	return nil
+}
+
+func runOwnersCheck(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("owners-check", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	repoFlag := fs.String("repo", os.Getenv("GITHUB_REPOSITORY"), "target owner/repo")
+	eventPath := fs.String("event-path", os.Getenv("GITHUB_EVENT_PATH"), "path to GitHub Actions event JSON")
+	prNum := fs.Int("pr", 0, "pull request number")
+	headSHA := fs.String("head-sha", "", "PR head commit SHA (resolves all matching open PRs)")
+	baseRef := fs.String("base-ref", "", "merge group target branch ref")
+	branches := fs.String("branches", "", "comma-separated path.Match branch patterns with optional ! exclusions (* does not cross /); required unless --dry-run is true")
+	mgHead := fs.String("merge-group-head", "", "merge_group head SHA")
+	sweep := fs.Bool("sweep", false, "re-evaluate recently updated open PRs")
+	sweepSince := fs.Duration("since", 30*time.Minute, "lookback window for --sweep")
+	localOwnersDir := fs.String("local-owners-dir", "", "local directory with OWNERS files (allowed only with --dry-run=true)")
+	checkName := fs.String("check-name", ownerscheck.DefaultCheckName, "GitHub Check Run context name")
+	ownersAppID := fs.Int64("owners-app-id", 0, "GitHub App ID of substrate-owners-bot (required with --sweep unless --dry-run is true)")
+	holdLabel := fs.String("hold-label", ownerscheck.DefaultHoldLabel, "label that blocks OWNERS approval")
+	dryRun := fs.Bool("dry-run", false, "evaluate without publishing a Check Run")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	branchesSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "branches" {
+			branchesSet = true
+		}
+	})
+	if (!*dryRun || branchesSet) && strings.TrimSpace(*branches) == "" {
+		return errors.New("branches must not be empty")
+	}
+
+	owner, repo, err := splitRepo(*repoFlag)
+	if err != nil {
+		return err
+	}
+	client, err := newGitHubClient()
+	if err != nil {
+		return err
+	}
+	opts := ownerscheck.Options{
+		Owner:          owner,
+		Repo:           repo,
+		CheckName:      *checkName,
+		OwnersAppID:    *ownersAppID,
+		HoldLabel:      *holdLabel,
+		ManagedBases:   splitBranchPatterns(*branches),
+		LocalOwnersDir: *localOwnersDir,
+		DryRun:         *dryRun,
+	}
+
+	if *sweep {
+		results, err := ownerscheck.RunSweep(ctx, client, opts, *sweepSince)
+		if err != nil {
+			return err
+		}
+		for _, res := range results {
+			fmt.Fprintf(stdout, "SHA %s: approved=%v published=%v (%s)\n", res.TargetSHA, res.Approved, res.Published, res.Title)
+		}
+		return nil
+	}
+
+	ev, err := loadEventPayload(*eventPath)
+	if err != nil {
+		return err
+	}
+	if *mgHead == "" && ev.MergeGroup != nil {
+		*mgHead = ev.MergeGroup.HeadSHA
+		if *baseRef == "" {
+			*baseRef = ev.MergeGroup.BaseRef
+		}
+	}
+	if *mgHead == "" && *prNum == 0 && *headSHA == "" {
+		switch {
+		case ev.PullRequest != nil && ev.PullRequest.Number > 0:
+			*prNum = ev.PullRequest.Number
+			*headSHA = ev.PullRequest.Head.SHA
+		case ev.WorkflowRun != nil && ev.WorkflowRun.HeadSHA != "":
+			*headSHA = ev.WorkflowRun.HeadSHA
+		}
+	}
+
+	opts.PRNumber = *prNum
+	opts.HeadSHA = *headSHA
+	opts.BaseRef = *baseRef
+	opts.MergeGroupHead = *mgHead
+
+	printOwnersResult := func(res *ownerscheck.Result) {
+		if res.SkippedNoPR {
+			fmt.Fprintf(stdout, "Skipped (%s)\n", res.Title)
+			return
+		}
+		fmt.Fprintf(stdout, "SHA %s: approved=%v published=%v (%s)\n\n%s", res.TargetSHA, res.Approved, res.Published, res.Title, res.Summary)
+	}
+
+	res, err := ownerscheck.Run(ctx, client, opts)
+	if err == nil {
+		printOwnersResult(res)
+	}
+	// re-evaluate the prior head SHA on synchronize so open siblings sharing it are updated
+	if *mgHead == "" && ev.PullRequest != nil && ev.Action == "synchronize" && ev.Before != "" && !strings.EqualFold(ev.Before, *headSHA) {
+		prevOpts := opts
+		prevOpts.PRNumber = 0
+		prevOpts.HeadSHA = ev.Before
+		prevRes, prevErr := ownerscheck.Run(ctx, client, prevOpts)
+		if prevErr == nil {
+			printOwnersResult(prevRes)
+		}
+		err = errors.Join(err, prevErr)
+	}
+	return err
+}
+
+func runMergeQueue(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("merge-queue", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	repoFlag := fs.String("repo", os.Getenv("GITHUB_REPOSITORY"), "target owner/repo")
+	eventPath := fs.String("event-path", os.Getenv("GITHUB_EVENT_PATH"), "path to GitHub Actions event JSON")
+	prNum := fs.Int("pr", 0, "pull request number")
+	headSHA := fs.String("head-sha", "", "PR head commit SHA (resolves all matching open PRs)")
+	defaultBranch := fs.String("default-branch", mergequeue.DefaultBranch, "default branch for /enqueue OWNERS authorization")
+	branches := fs.String("branches", "main", "comma-separated path.Match branch patterns with optional ! exclusions (* does not cross /)")
+	checkName := fs.String("check-name", mergequeue.DefaultCheckName, "OWNERS Check Run name required before enqueuing")
+	ownersAppID := fs.Int64("owners-app-id", 0, "GitHub App ID of substrate-owners-bot (required, must be > 0)")
+	holdLabel := fs.String("hold-label", mergequeue.DefaultHoldLabel, "label that dequeues PRs")
+	autoMerge := fs.Bool("auto-merge", false, "use enablePullRequestAutoMerge instead of direct enqueuePullRequest")
+	mergeMethod := fs.String("merge-method", "SQUASH", "merge method for --auto-merge (SQUASH, MERGE, REBASE)")
+	forceDequeue := fs.Bool("dequeue", false, "force dequeue regardless of check state")
+	dryRun := fs.Bool("dry-run", false, "evaluate without calling enqueuePullRequest/dequeuePullRequest")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*defaultBranch) == "" {
+		return errors.New("default-branch must not be empty")
+	}
+	if strings.TrimSpace(*branches) == "" {
+		return errors.New("branches must not be empty")
+	}
+
+	owner, repo, err := splitRepo(*repoFlag)
+	if err != nil {
+		return err
+	}
+	ev, err := loadEventPayload(*eventPath)
+	if err != nil {
+		return err
+	}
+	var commentCtx *mergequeue.CommentContext
+	eventName := strings.TrimSpace(os.Getenv("GITHUB_EVENT_NAME"))
+	if eventName == "issue_comment" || ev.Comment != nil {
+		if ev.Issue == nil {
+			return errors.New("issue_comment event payload is missing issue")
+		}
+		trimmed := strings.TrimSpace(string(ev.Issue.PullRequest))
+		if trimmed == "" || trimmed == "null" {
+			fmt.Fprintln(stdout, "Ignoring issue comment (not a pull request).")
+			return nil
+		}
+		if ev.Comment == nil {
+			return errors.New("issue_comment event payload is missing comment")
+		}
+		if ev.Action != "created" {
+			fmt.Fprintf(stdout, "Ignoring issue_comment action %q.\n", ev.Action)
+			return nil
+		}
+		if *prNum == 0 {
+			*prNum = ev.Issue.Number
+		}
+		commentCtx = &mergequeue.CommentContext{
+			Author:     ev.Comment.User.Login,
+			AuthorType: ev.Comment.User.Type,
+			Body:       ev.Comment.Body,
+		}
+	}
+	if *prNum == 0 && *headSHA == "" {
+		switch {
+		case ev.PullRequest != nil && ev.PullRequest.Number > 0:
+			*prNum = ev.PullRequest.Number
+		case ev.CheckRun != nil && ev.CheckRun.HeadSHA != "":
+			*headSHA = ev.CheckRun.HeadSHA
+		case ev.WorkflowRun != nil && ev.WorkflowRun.HeadSHA != "":
+			*headSHA = ev.WorkflowRun.HeadSHA
+		}
+	}
+
+	client, err := newGitHubClient()
+	if err != nil {
+		return err
+	}
+	actions, err := mergequeue.Run(ctx, client, mergequeue.Options{
+		Owner:         owner,
+		Repo:          repo,
+		PRNumber:      *prNum,
+		HeadSHA:       *headSHA,
+		DefaultBranch: *defaultBranch,
+		Branches:      splitBranchPatterns(*branches),
+		CheckName:     *checkName,
+		OwnersAppID:   *ownersAppID,
+		HoldLabel:     *holdLabel,
+		AutoMerge:     *autoMerge,
+		MergeMethod:   *mergeMethod,
+		ForceDequeue:  *forceDequeue,
+		DryRun:        *dryRun,
+		Comment:       commentCtx,
+	})
+	if err != nil {
+		return err
+	}
+	for _, a := range actions {
+		fmt.Fprintf(stdout, "PR #%d: %s (%s)\n", a.PRNumber, a.Action, a.Reason)
+	}
+	return nil
+}

@@ -2,29 +2,11 @@ The current maintainers of this repo are listed below.
 
 <!-- Maintainer affiliations must be updated within 30 days of employment changes. -->
 
-| Name                      | GitHub/GitLab ID | Company/Organization |
-| ------------------------- | ---------------- | -------------------- |
-|                           |                  |                      |
-|                           |                  |                      |
-|                           |                  |                      |
-|                           |                  |                      |
-
-<!--
-## Emeritus Maintainers
-
-Maintainers who have stepped back from active participation are recognized
-here. Emeritus maintainers do not have voting rights or merge access but are
-recognized for their contributions and may be consulted on project matters.
-
-A maintainer is moved to emeritus status after [TODO: Number, e.g. 12] months
-of inactivity, or by request. An emeritus maintainer may return to active
-status through the normal maintainer nomination process. See [the project
-Governance](GOVERNANCE.md) for the full maintainer lifecycle.
-
-| Name | GitHub/GitLab ID | Date moved to emeritus |
-| ---- | ---------------- | ---------------------- |
-|      |                  |                        |
--->
+| Name             | GitHub/GitLab ID | Company/Organization |
+| ---------------- | ---------------- | -------------------- |
+| Benjamin Elder   | BenTheElder      | Google               |
+| Dmitry Berkovich | dberkov          | Google               |
+| Tim Hockin       | thockin          | Google               |
 
 ## Maintainer Affiliation Updates
 
@@ -38,5 +20,5 @@ diversity during project evaluations.
 This list must be kept in sync with the
 [CNCF Project Maintainers list](https://github.com/cncf/foundation/blob/main/project-maintainers.csv).
 
-See [the project Governance](GOVERNANCE.md) for how maintainers are selected,
+See [the project Governance](https://github.com/agent-substrate/substrate/blob/main/GOVERNANCE.md) for how maintainers are selected,
 replaced, and removed.

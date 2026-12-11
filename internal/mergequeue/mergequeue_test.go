@@ -1,0 +1,595 @@
+// Copyright 2026 The Agent Substrate Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package mergequeue
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	gh "github.com/agent-substrate/github-automation/internal/github"
+)
+
+type fakeClient struct {
+	branchSHAs       map[string]string
+	owners           map[string]map[string][]byte
+	prs              map[int]*gh.PullRequest
+	files            map[int][]gh.PullRequestFile
+	reviews          map[int][]gh.Review
+	baseRefChanged   map[int]time.Time
+	openBySHA        map[string][]int
+	checks           map[string][]gh.CheckRun
+	mqEntries        map[string][]gh.MergeQueueEntry
+	mqErr            error
+	enqueueErr       error
+	disableAutoErr   error
+	enqueued         map[string]string // nodeID -> expectedHeadOID
+	dequeued         []string
+	autoMerged       map[string]string
+	autoMergeOff     []string
+	existingComments map[int][]gh.IssueComment
+	comments         []string
+	updatedIDs       []int64
+}
+
+func (f *fakeClient) GetBranchHeadSHA(_ context.Context, _, _, branch string) (string, error) {
+	if sha, ok := f.branchSHAs[branch]; ok {
+		return sha, nil
+	}
+	return "base1", nil
+}
+func (f *fakeClient) ListTree(_ context.Context, _, _, sha string) ([]gh.TreeEntry, bool, error) {
+	m := f.owners[sha]
+	if m == nil {
+		return []gh.TreeEntry{{Path: "OWNERS", Type: "blob", Mode: "100644"}}, false, nil
+	}
+	entries := make([]gh.TreeEntry, 0, len(m))
+	for p := range m {
+		entries = append(entries, gh.TreeEntry{Path: p, Type: "blob", Mode: "100644"})
+	}
+	return entries, false, nil
+}
+func (f *fakeClient) ListTreeNonRecursive(context.Context, string, string, string) ([]gh.TreeEntry, bool, error) {
+	return nil, false, errors.New("not implemented")
+}
+func (f *fakeClient) GetFileRaw(_ context.Context, _, _, ref, p string) ([]byte, error) {
+	if m := f.owners[ref]; m != nil {
+		if b, ok := m[p]; ok {
+			return b, nil
+		}
+		return nil, errors.New("not found")
+	}
+	if p == "OWNERS" {
+		return []byte("approvers:\n  - rootowner\n"), nil
+	}
+	return nil, errors.New("not found")
+}
+func (f *fakeClient) IsNotFound(error) bool { return false }
+func (f *fakeClient) GetPullRequest(_ context.Context, _, _ string, n int) (*gh.PullRequest, error) {
+	pr, ok := f.prs[n]
+	if !ok {
+		return nil, errors.New("not found")
+	}
+	return pr, nil
+}
+func (f *fakeClient) ListPullRequestFiles(_ context.Context, _, _ string, n int) ([]gh.PullRequestFile, error) {
+	return f.files[n], nil
+}
+func (f *fakeClient) ListPullRequestReviews(_ context.Context, _, _ string, n int) ([]gh.Review, error) {
+	return f.reviews[n], nil
+}
+func (f *fakeClient) LatestBaseRefChangedAt(_ context.Context, _, _ string, n int) (time.Time, error) {
+	return f.baseRefChanged[n], nil
+}
+func (f *fakeClient) ListOpenPullRequestsByHeadSHA(_ context.Context, _, _, sha string) ([]int, error) {
+	return f.openBySHA[sha], nil
+}
+func (f *fakeClient) ListCheckRunsForRef(_ context.Context, _, _, ref, _ string, _ int64) ([]gh.CheckRun, error) {
+	return f.checks[ref], nil
+}
+func (f *fakeClient) ListMergeQueueEntries(_ context.Context, _, _, branch string) ([]gh.MergeQueueEntry, error) {
+	if f.mqErr != nil {
+		return nil, f.mqErr
+	}
+	return f.mqEntries[branch], nil
+}
+func (f *fakeClient) EnqueuePullRequest(_ context.Context, nodeID, oid string) error {
+	if f.enqueueErr != nil {
+		return f.enqueueErr
+	}
+	if f.enqueued == nil {
+		f.enqueued = map[string]string{}
+	}
+	f.enqueued[nodeID] = oid
+	return nil
+}
+func (f *fakeClient) DequeuePullRequest(_ context.Context, nodeID string) error {
+	f.dequeued = append(f.dequeued, nodeID)
+	return nil
+}
+func (f *fakeClient) EnablePullRequestAutoMerge(_ context.Context, nodeID, oid, _ string) error {
+	if f.enqueueErr != nil {
+		return f.enqueueErr
+	}
+	if f.autoMerged == nil {
+		f.autoMerged = map[string]string{}
+	}
+	f.autoMerged[nodeID] = oid
+	return nil
+}
+func (f *fakeClient) DisablePullRequestAutoMerge(_ context.Context, nodeID string) error {
+	f.autoMergeOff = append(f.autoMergeOff, nodeID)
+	return f.disableAutoErr
+}
+func (f *fakeClient) ListIssueComments(_ context.Context, _, _ string, n int) ([]gh.IssueComment, error) {
+	return f.existingComments[n], nil
+}
+func (f *fakeClient) CreateIssueComment(_ context.Context, _, _ string, _ int, body string) (*gh.IssueComment, error) {
+	f.comments = append(f.comments, body)
+	return &gh.IssueComment{ID: 1, Body: body}, nil
+}
+func (f *fakeClient) UpdateIssueComment(_ context.Context, _, _ string, id int64, body string) (*gh.IssueComment, error) {
+	f.updatedIDs = append(f.updatedIDs, id)
+	f.comments = append(f.comments, body)
+	return &gh.IssueComment{ID: id, Body: body}, nil
+}
+
+func seedApprovedPR(fc *fakeClient, num int, nodeID, sha string, ownersApp *struct {
+	ID   int64  `json:"id"`
+	Slug string `json:"slug"`
+}) {
+	if fc.prs == nil {
+		fc.prs = map[int]*gh.PullRequest{}
+	}
+	if fc.files == nil {
+		fc.files = map[int][]gh.PullRequestFile{}
+	}
+	if fc.reviews == nil {
+		fc.reviews = map[int][]gh.Review{}
+	}
+	if fc.checks == nil {
+		fc.checks = map[string][]gh.CheckRun{}
+	}
+	if fc.mqEntries == nil {
+		fc.mqEntries = map[string][]gh.MergeQueueEntry{"main": {}}
+	}
+	fc.prs[num] = &gh.PullRequest{
+		Number: num, NodeID: nodeID, State: "open",
+		User:         gh.User{ID: 10, Login: "author"},
+		Base:         gh.PullRequestRef{Ref: "main", SHA: "base1"},
+		Head:         gh.PullRequestRef{SHA: sha},
+		Commits:      1,
+		ChangedFiles: 1,
+	}
+	fc.files[num] = []gh.PullRequestFile{{Filename: "README.md"}}
+	fc.reviews[num] = []gh.Review{{ID: int64(100 + num), User: gh.User{ID: 20, Login: "rootowner", Type: "User"}, State: "APPROVED", CommitID: sha}}
+	fc.checks[sha] = []gh.CheckRun{{ID: 10, Name: "owners", Status: "completed", Conclusion: "success", App: ownersApp}}
+}
+
+func TestMergeQueueSync(t *testing.T) {
+	ownersApp := &struct {
+		ID   int64  `json:"id"`
+		Slug string `json:"slug"`
+	}{ID: 777, Slug: "substrate-owners-bot"}
+	actionsApp := &struct {
+		ID   int64  `json:"id"`
+		Slug string `json:"slug"`
+	}{ID: 15368, Slug: "github-actions"}
+
+	t.Run("requires owners-app-id > 0", func(t *testing.T) {
+		fc := &fakeClient{}
+		for _, id := range []int64{0, -5} {
+			if _, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 1, OwnersAppID: id}); err == nil {
+				t.Errorf("expected error for OwnersAppID=%d", id)
+			}
+		}
+	})
+
+	t.Run("enqueues approved PR pinned to head SHA", func(t *testing.T) {
+		fc := &fakeClient{}
+		seedApprovedPR(fc, 1, "PR_1", "sha1", ownersApp)
+		acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 1, OwnersAppID: 777})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(acts) != 1 || acts[0].Action != "enqueued" || fc.enqueued["PR_1"] != "sha1" {
+			t.Fatalf("expected enqueue pinned to sha1, got acts=%+v enqueued=%+v", acts, fc.enqueued)
+		}
+	})
+
+	t.Run("blocks enqueue when check run passes but per-PR OWNERS evaluation fails", func(t *testing.T) {
+		fc := &fakeClient{}
+		seedApprovedPR(fc, 1, "PR_1", "sha1", ownersApp)
+		fc.reviews[1] = nil
+		acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 1, OwnersAppID: 777})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(acts) != 1 || acts[0].Action != "noop" || len(fc.enqueued) != 0 {
+			t.Fatalf("expected unapproved PR not to enqueue, got acts=%+v enqueued=%+v", acts, fc.enqueued)
+		}
+	})
+
+	t.Run("ignores spoofed check run from wrong App ID", func(t *testing.T) {
+		fc := &fakeClient{
+			prs: map[int]*gh.PullRequest{
+				1: {Number: 1, NodeID: "PR_1", State: "open", Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "sha1"}},
+			},
+			checks: map[string][]gh.CheckRun{
+				"sha1": {{ID: 10, Name: "owners", Status: "completed", Conclusion: "success", App: actionsApp}},
+			},
+			mqEntries: map[string][]gh.MergeQueueEntry{"main": {}},
+		}
+		acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 1, OwnersAppID: 777})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(acts) != 1 || acts[0].Action != "noop" || len(fc.enqueued) != 0 {
+			t.Fatalf("expected spoofed check run not to enqueue, got acts=%+v enqueued=%+v", acts, fc.enqueued)
+		}
+	})
+
+	t.Run("does not dequeue queued approved PR while owners check is evaluating", func(t *testing.T) {
+		runs := []gh.CheckRun{
+			{ID: 11, Name: "owners", Status: "queued", Output: gh.CheckRunOutput{Title: "Evaluating OWNERS"}, App: ownersApp},
+			{ID: 11, Name: "owners", Status: "in_progress", App: ownersApp},
+			{ID: 11, Name: "owners", Status: "pending", App: ownersApp},
+			{ID: 11, Name: "owners", Status: "waiting", App: ownersApp},
+			{ID: 11, Name: "owners", Status: "requested", App: ownersApp},
+		}
+		for _, cr := range runs {
+			fc := &fakeClient{}
+			seedApprovedPR(fc, 2, "PR_2", "sha2", ownersApp)
+			fc.checks["sha2"] = []gh.CheckRun{cr}
+			fc.mqEntries["main"] = []gh.MergeQueueEntry{{PRNumber: 2, PRNodeID: "PR_2"}}
+			acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 2, OwnersAppID: 777})
+			if err != nil {
+				t.Fatalf("status %q returned unexpected error: %v", cr.Status, err)
+			}
+			if len(acts) != 1 || acts[0].Action != "noop" || len(fc.dequeued) != 0 {
+				t.Fatalf("status %q should noop without dequeue, got acts=%+v dequeued=%v", cr.Status, acts, fc.dequeued)
+			}
+		}
+	})
+
+	t.Run("dequeues queued unapproved PR during evaluating and resting queued owners check", func(t *testing.T) {
+		for _, title := range []string{"Evaluating OWNERS", "Waiting for OWNERS approval"} {
+			fc := &fakeClient{}
+			seedApprovedPR(fc, 2, "PR_2", "sha2", ownersApp)
+			fc.reviews[2] = nil
+			fc.checks["sha2"] = []gh.CheckRun{{ID: 11, Name: "owners", Status: "queued", Output: gh.CheckRunOutput{Title: title}, App: ownersApp}}
+			fc.mqEntries["main"] = []gh.MergeQueueEntry{{PRNumber: 2, PRNodeID: "PR_2"}}
+			acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 2, OwnersAppID: 777})
+			if err != nil {
+				t.Fatalf("title %q returned unexpected error: %v", title, err)
+			}
+			if len(acts) != 1 || acts[0].Action != "dequeued" || len(fc.dequeued) != 1 {
+				t.Fatalf("title %q should dequeue unapproved PR, got acts=%+v dequeued=%v", title, acts, fc.dequeued)
+			}
+		}
+
+		// evaluation error while owners check is actively evaluating returns an error without dequeuing
+		fcErr := &fakeClient{}
+		seedApprovedPR(fcErr, 2, "PR_2", "sha2", ownersApp)
+		fcErr.owners = map[string]map[string][]byte{"base1": {}}
+		fcErr.checks["sha2"] = []gh.CheckRun{{ID: 11, Name: "owners", Status: "queued", Output: gh.CheckRunOutput{Title: "Evaluating OWNERS"}, App: ownersApp}}
+		fcErr.mqEntries["main"] = []gh.MergeQueueEntry{{PRNumber: 2, PRNodeID: "PR_2"}}
+		acts, err := Run(context.Background(), fcErr, Options{Owner: "o", Repo: "r", PRNumber: 2, OwnersAppID: 777})
+		if err == nil || len(acts) != 0 || len(fcErr.dequeued) != 0 {
+			t.Fatalf("expected error without dequeue when EvaluatePR fails during evaluation, acts=%+v dequeued=%v err=%v", acts, fcErr.dequeued, err)
+		}
+	})
+
+	t.Run("does not dequeue or enqueue when shared owners check is not success but PR passes EvaluatePR", func(t *testing.T) {
+		checks := []gh.CheckRun{
+			{ID: 12, Name: "owners", Status: "completed", Conclusion: "failure", App: ownersApp},
+			{ID: 12, Name: "owners", Status: "queued", Output: gh.CheckRunOutput{Title: "Waiting for OWNERS approval"}, App: ownersApp},
+		}
+		for _, cr := range checks {
+			fc := &fakeClient{}
+			seedApprovedPR(fc, 2, "PR_2", "sha2", ownersApp)
+			fc.checks["sha2"] = []gh.CheckRun{cr}
+			fc.mqEntries["main"] = []gh.MergeQueueEntry{{PRNumber: 2, PRNodeID: "PR_2"}}
+			acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 2, OwnersAppID: 777})
+			if err != nil || len(acts) != 1 || acts[0].Action != "noop" || len(fc.dequeued) != 0 {
+				t.Fatalf("check %+v: expected queued approved PR kept on non-success shared check, acts=%+v dequeued=%v err=%v", cr, acts, fc.dequeued, err)
+			}
+			// unqueued approved PR also returns noop while shared check is non-success
+			fc.mqEntries["main"] = nil
+			acts, err = Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 2, OwnersAppID: 777})
+			if err != nil || len(acts) != 1 || acts[0].Action != "noop" || len(fc.enqueued) != 0 {
+				t.Fatalf("check %+v: expected unqueued approved PR not enqueued on non-success shared check, acts=%+v enqueued=%v err=%v", cr, acts, fc.enqueued, err)
+			}
+		}
+	})
+
+	t.Run("reconciles sibling open PRs sharing head SHA on PRNumber event", func(t *testing.T) {
+		fc := &fakeClient{openBySHA: map[string][]int{"shared": {1, 2}}}
+		seedApprovedPR(fc, 1, "PR_1", "shared", ownersApp)
+		seedApprovedPR(fc, 2, "PR_2", "shared", ownersApp)
+		fc.prs[2].Labels = []gh.Label{{Name: DefaultHoldLabel}}
+		fc.mqEntries["main"] = []gh.MergeQueueEntry{{PRNumber: 1, PRNodeID: "PR_1"}, {PRNumber: 2, PRNodeID: "PR_2"}}
+		acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 1, OwnersAppID: 777})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(acts) != 2 || len(fc.dequeued) != 1 || fc.dequeued[0] != "PR_2" {
+			t.Fatalf("expected sibling PR_2 dequeued alongside PR_1, acts=%+v dequeued=%v", acts, fc.dequeued)
+		}
+	})
+
+	t.Run("dequeues queued PR when hold label is present", func(t *testing.T) {
+		fc := &fakeClient{
+			prs: map[int]*gh.PullRequest{
+				2: {
+					Number: 2, NodeID: "PR_2", State: "open",
+					Base:   gh.PullRequestRef{Ref: "main"},
+					Head:   gh.PullRequestRef{SHA: "sha2"},
+					Labels: []gh.Label{{Name: DefaultHoldLabel}},
+				},
+			},
+			mqEntries: map[string][]gh.MergeQueueEntry{"main": {{PRNumber: 2, PRNodeID: "PR_2"}}},
+		}
+		acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 2, OwnersAppID: 777})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(acts) != 1 || acts[0].Action != "dequeued" || len(fc.dequeued) != 1 || fc.dequeued[0] != "PR_2" {
+			t.Fatalf("expected dequeue on hold, got acts=%+v dequeued=%+v", acts, fc.dequeued)
+		}
+	})
+
+	t.Run("comments for manual enqueue on 403 workflow permission error and never edits human comment", func(t *testing.T) {
+		fc := &fakeClient{
+			enqueueErr: &gh.APIError{StatusCode: 403, Message: "refusing to allow a GitHub App to create or update workflow without workflows permission"},
+			existingComments: map[int][]gh.IssueComment{
+				4: {{ID: 99, Body: commentMarker + " spoof", User: gh.User{ID: 50, Login: "human", Type: "User"}}},
+			},
+		}
+		seedApprovedPR(fc, 4, "PR_4", "sha4", ownersApp)
+		acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 4, OwnersAppID: 777})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(acts) != 1 || acts[0].Action != "manual_enqueue_required" || len(fc.comments) != 1 || len(fc.updatedIDs) != 0 {
+			t.Fatalf("expected new manual_enqueue comment without editing human comment, got acts=%+v updated=%v", acts, fc.updatedIDs)
+		}
+		fc.existingComments[4] = append(fc.existingComments[4], gh.IssueComment{ID: 100, Body: commentMarker + " old", User: gh.User{ID: 60, Login: "substrate-merge-bot[bot]", Type: "Bot"}})
+		if _, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 4, OwnersAppID: 777}); err != nil {
+			t.Fatalf("unexpected error updating bot comment: %v", err)
+		}
+		if len(fc.updatedIDs) != 1 || fc.updatedIDs[0] != 100 {
+			t.Fatalf("expected bot comment 100 to be updated, got %v", fc.updatedIDs)
+		}
+	})
+
+	t.Run("does not misclassify generic 403 or merge conflicts", func(t *testing.T) {
+		fc := &fakeClient{enqueueErr: &gh.APIError{StatusCode: 403, Message: "secondary rate limit"}}
+		seedApprovedPR(fc, 4, "PR_4", "sha4", ownersApp)
+		if _, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 4, OwnersAppID: 777}); err == nil {
+			t.Fatal("expected generic 403 to return an error")
+		}
+		if len(fc.comments) != 0 {
+			t.Fatalf("expected no workflow-permission comment on generic 403, got %v", fc.comments)
+		}
+
+		fc.enqueueErr = errors.New("github graphql error: Pull request is not mergeable due to merge conflicts")
+		acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 4, OwnersAppID: 777})
+		if err == nil || len(acts) != 0 {
+			t.Fatalf("expected merge conflict to surface as error, got acts=%+v err=%v", acts, err)
+		}
+	})
+
+	t.Run("treats waiting-for-checks error as waiting_for_ci instead of failing", func(t *testing.T) {
+		fc := &fakeClient{
+			enqueueErr: errors.New("github graphql error: Required status checks are expected"),
+		}
+		seedApprovedPR(fc, 5, "PR_5", "sha5", ownersApp)
+		acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 5, OwnersAppID: 777})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(acts) != 1 || acts[0].Action != "waiting_for_ci" {
+			t.Fatalf("expected waiting_for_ci, got %+v", acts)
+		}
+	})
+
+	t.Run("auto-merge handles missing merge queue, avoids redundant enable, and surfaces disable error", func(t *testing.T) {
+		fc := &fakeClient{mqErr: fmt.Errorf("%w %q", gh.ErrNoMergeQueue, "main")}
+		seedApprovedPR(fc, 6, "PR_6", "sha6", ownersApp)
+		acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 6, OwnersAppID: 777, AutoMerge: true})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(acts) != 1 || acts[0].Action != "auto_merge_enabled" || fc.autoMerged["PR_6"] != "sha6" {
+			t.Fatalf("expected auto_merge_enabled at sha6, got acts=%+v autoMerged=%+v", acts, fc.autoMerged)
+		}
+
+		// already enabled -> noop
+		fc.prs[6].AutoMerge = &gh.AutoMerge{MergeMethod: "SQUASH"}
+		acts, err = Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 6, OwnersAppID: 777, AutoMerge: true})
+		if err != nil || len(acts) != 1 || acts[0].Action != "noop" {
+			t.Fatalf("expected noop when auto-merge already enabled, got acts=%+v err=%v", acts, err)
+		}
+
+		// held with auto-merge enabled returns disable error
+		disableErr := errors.New("disable failed")
+		fc.disableAutoErr = disableErr
+		fc.prs[6].Labels = []gh.Label{{Name: DefaultHoldLabel}}
+		if _, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 6, OwnersAppID: 777, AutoMerge: true}); !errors.Is(err, disableErr) {
+			t.Fatalf("expected disable auto-merge error, got %v", err)
+		}
+	})
+
+	t.Run("skips enqueue when sibling on same head SHA and base has hold label", func(t *testing.T) {
+		fc := &fakeClient{openBySHA: map[string][]int{"shared": {1, 2}}}
+		seedApprovedPR(fc, 1, "PR_1", "shared", ownersApp)
+		seedApprovedPR(fc, 2, "PR_2", "shared", ownersApp)
+		fc.prs[2].Labels = []gh.Label{{Name: DefaultHoldLabel}}
+		acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 1, OwnersAppID: 777})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(acts) != 2 || len(fc.enqueued) != 0 || acts[0].Action != "noop" {
+			t.Fatalf("expected enqueue skipped due to held sibling, acts=%+v enqueued=%v", acts, fc.enqueued)
+		}
+		// auto-merge is also skipped
+		if _, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 1, OwnersAppID: 777, AutoMerge: true}); err != nil {
+			t.Fatalf("unexpected auto-merge error: %v", err)
+		}
+		if len(fc.autoMerged) != 0 {
+			t.Fatalf("expected auto-merge skipped due to held sibling, got %v", fc.autoMerged)
+		}
+		// held sibling on a different base branch does not block enqueue on main
+		fc.prs[2].Base.Ref = "release-1.1"
+		acts, err = Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 1, OwnersAppID: 777, Branches: []string{"main", "release-*", "!release-1.0"}})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if fc.enqueued["PR_1"] != "shared" {
+			t.Fatalf("expected PR_1 enqueued when held sibling targets different base, acts=%+v enqueued=%v", acts, fc.enqueued)
+		}
+	})
+
+	t.Run("validates branch patterns and keeps ErrNoMergeQueue fatal without auto-merge", func(t *testing.T) {
+		fc := &fakeClient{}
+		if _, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 1, OwnersAppID: 777, Branches: []string{"!release-1.0"}}); err == nil {
+			t.Fatal("expected exclude-only branch pattern error")
+		}
+		fc.mqErr = fmt.Errorf("%w %q", gh.ErrNoMergeQueue, "release-1.2")
+		seedApprovedPR(fc, 9, "PR_9", "sha9", ownersApp)
+		fc.prs[9].Base.Ref = "release-1.2"
+		if _, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 9, OwnersAppID: 777, Branches: []string{"main", "release-*", "!release-0.*", "!release-1.0"}}); !errors.Is(err, gh.ErrNoMergeQueue) {
+			t.Fatalf("expected ErrNoMergeQueue without auto-merge, got %v", err)
+		}
+	})
+
+	t.Run("refuses enqueue when sibling PR fetch fails while still dequeuing held siblings", func(t *testing.T) {
+		fc := &fakeClient{openBySHA: map[string][]int{"shared": {1, 2}}}
+		seedApprovedPR(fc, 2, "PR_2", "shared", ownersApp)
+		acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", HeadSHA: "shared", OwnersAppID: 777})
+		if err == nil {
+			t.Fatal("expected error for missing PR #1")
+		}
+		if len(fc.enqueued) != 0 || len(acts) != 1 || acts[0].Action != "noop" {
+			t.Fatalf("expected PR #2 not enqueued with incomplete siblings, acts=%+v enqueued=%v", acts, fc.enqueued)
+		}
+		fc.prs[2].Labels = []gh.Label{{Name: DefaultHoldLabel}}
+		fc.mqEntries["main"] = []gh.MergeQueueEntry{{PRNumber: 2, PRNodeID: "PR_2"}}
+		acts, err = Run(context.Background(), fc, Options{Owner: "o", Repo: "r", HeadSHA: "shared", OwnersAppID: 777})
+		if err == nil {
+			t.Fatal("expected error for missing PR #1")
+		}
+		if len(acts) != 1 || acts[0].Action != "dequeued" {
+			t.Fatalf("expected held PR #2 still dequeued despite missing sibling, got %+v", acts)
+		}
+	})
+
+	t.Run("skips branches without merge queue", func(t *testing.T) {
+		fc := &fakeClient{
+			prs: map[int]*gh.PullRequest{
+				3: {Number: 3, NodeID: "PR_3", State: "open", Base: gh.PullRequestRef{Ref: "release-1.1"}, Head: gh.PullRequestRef{SHA: "sha3"}},
+			},
+		}
+		acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 3, OwnersAppID: 777})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(acts) != 1 || acts[0].Action != "noop" {
+			t.Fatalf("expected noop on unmanaged branch, got %+v", acts)
+		}
+	})
+
+	t.Run("enqueue comment command parsing and authorization", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+			want bool
+		}{
+			{name: "exact", body: "/enqueue", want: true},
+			{name: "case insensitive with whitespace", body: "  /EnQueue  \n", want: true},
+			{name: "extra argument rejected", body: "/enqueue now", want: false},
+			{name: "blockquote ignored", body: "> /enqueue", want: false},
+			{name: "fenced block ignored", body: "```\n/enqueue\n```", want: false},
+			{name: "html comment ignored", body: "<!--\n/enqueue\n-->", want: false},
+		} {
+			if got := HasEnqueueCommand(tc.body); got != tc.want {
+				t.Errorf("%s: HasEnqueueCommand(%q)=%v, want %v", tc.name, tc.body, got, tc.want)
+			}
+		}
+
+		// reviewer in default-branch OWNERS can enqueue target PR without enqueueing sibling
+		fc := &fakeClient{openBySHA: map[string][]int{"shared": {1, 2}}}
+		seedApprovedPR(fc, 1, "PR_1", "shared", ownersApp)
+		seedApprovedPR(fc, 2, "PR_2", "shared", ownersApp)
+		fc.owners = map[string]map[string][]byte{
+			"base1": {"OWNERS": []byte("approvers:\n  - rootowner\nreviewers:\n  - rev\n")},
+		}
+		acts, err := Run(context.Background(), fc, Options{
+			Owner: "o", Repo: "r", PRNumber: 1, OwnersAppID: 777,
+			Comment: &CommentContext{Author: "rev", AuthorType: "User", Body: "/enqueue"},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(acts) != 1 || acts[0].PRNumber != 1 || acts[0].Action != "enqueued" || len(fc.enqueued) != 1 || fc.enqueued["PR_1"] != "shared" {
+			t.Fatalf("expected only PR_1 enqueued, acts=%+v enqueued=%v", acts, fc.enqueued)
+		}
+
+		// held sibling on same base still blocks /enqueue
+		fc.enqueued = nil
+		fc.prs[2].Labels = []gh.Label{{Name: DefaultHoldLabel}}
+		acts, err = Run(context.Background(), fc, Options{
+			Owner: "o", Repo: "r", PRNumber: 1, OwnersAppID: 777,
+			Comment: &CommentContext{Author: "rev", AuthorType: "User", Body: "/enqueue"},
+		})
+		if err != nil || len(acts) != 1 || acts[0].Action != "noop" || len(fc.enqueued) != 0 {
+			t.Fatalf("expected held sibling to block /enqueue, acts=%+v enqueued=%v err=%v", acts, fc.enqueued, err)
+		}
+
+		// non-member and bot comments return noop without enqueueing
+		fc.prs[2].Labels = nil
+		for _, comment := range []*CommentContext{
+			{Author: "outsider", AuthorType: "User", Body: "/enqueue"},
+			{Author: "rev", AuthorType: "Bot", Body: "/enqueue"},
+			{Author: "some-app[bot]", AuthorType: "User", Body: "/enqueue"},
+			{Author: "", AuthorType: "User", Body: "/enqueue"},
+			{Author: "rev", AuthorType: "User", Body: "> /enqueue"},
+		} {
+			acts, err = Run(context.Background(), fc, Options{
+				Owner: "o", Repo: "r", PRNumber: 1, OwnersAppID: 777,
+				Comment: comment,
+			})
+			if err != nil || len(acts) != 1 || acts[0].Action != "noop" || len(fc.enqueued) != 0 {
+				t.Fatalf("comment %+v: expected noop, acts=%+v enqueued=%v err=%v", comment, acts, fc.enqueued, err)
+			}
+		}
+
+		// force dequeue and whitespace default branch fail closed
+		if _, err := Run(context.Background(), fc, Options{
+			Owner: "o", Repo: "r", PRNumber: 1, OwnersAppID: 777, ForceDequeue: true,
+			Comment: &CommentContext{Author: "rev", AuthorType: "User", Body: "/enqueue"},
+		}); err == nil {
+			t.Fatal("expected ForceDequeue with Comment to fail")
+		}
+		if _, err := Run(context.Background(), fc, Options{
+			Owner: "o", Repo: "r", PRNumber: 1, OwnersAppID: 777, DefaultBranch: "main branch",
+		}); err == nil {
+			t.Fatal("expected whitespace DefaultBranch to fail")
+		}
+	})
+}

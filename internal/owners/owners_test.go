@@ -1,0 +1,409 @@
+// Copyright 2026 The Agent Substrate Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package owners
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	gh "github.com/agent-substrate/github-automation/internal/github"
+)
+
+func TestParse(t *testing.T) {
+	tests := []struct {
+		name      string
+		yaml      string
+		approvers []string
+		reviewers []string
+		noParent  bool
+		wantErr   bool
+	}{
+		{
+			name:      "basic case insensitive and deduped",
+			yaml:      "approvers:\n  - BenTheElder\n  - thockin\n  - bentheelder\nreviewers:\n  - Alice\n",
+			approvers: []string{"bentheelder", "thockin"},
+			reviewers: []string{"alice"},
+		},
+		{
+			name:      "no_parent_owners option",
+			yaml:      "options:\n  no_parent_owners: true\napprovers:\n  - area-owner\n",
+			approvers: []string{"area-owner"},
+			noParent:  true,
+		},
+		{
+			name: "empty comments only",
+			yaml: "# nothing here\n",
+		},
+		{
+			name:    "unknown field fails closed",
+			yaml:    "approver:\n  - BenTheElder\n",
+			wantErr: true,
+		},
+		{
+			name:    "filters unsupported fails closed",
+			yaml:    "filters:\n  \".*\":\n    approvers:\n      - alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "github team rejected",
+			yaml:    "approvers:\n  - agent-substrate/maintainers\n",
+			wantErr: true,
+		},
+		{
+			name:    "at mention rejected",
+			yaml:    "approvers:\n  - @BenTheElder\n",
+			wantErr: true,
+		},
+		{
+			name:    "bot handle rejected",
+			yaml:    "approvers:\n  - dependabot[bot]\n",
+			wantErr: true,
+		},
+		{
+			name:    "double hyphen rejected",
+			yaml:    "approvers:\n  - foo--bar\n",
+			wantErr: true,
+		},
+		{
+			name:    "multi document yaml rejected",
+			yaml:    "approvers:\n  - alice\n---\napprovers:\n  - bob\n",
+			wantErr: true,
+		},
+		{
+			name:    "no_parent_owners without approvers rejected",
+			yaml:    "options:\n  no_parent_owners: true\nreviewers:\n  - alice\n",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(tc.yaml))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error parsing OWNERS, got %+v", cfg)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error parsing OWNERS: %v", err)
+			}
+			if !slices.Equal(cfg.Approvers, tc.approvers) {
+				t.Errorf("expected approvers %v, but got %v", tc.approvers, cfg.Approvers)
+			}
+			if !slices.Equal(cfg.Reviewers, tc.reviewers) {
+				t.Errorf("expected reviewers %v, but got %v", tc.reviewers, cfg.Reviewers)
+			}
+			if cfg.Options.NoParentOwners != tc.noParent {
+				t.Errorf("expected no_parent_owners %v, but got %v", tc.noParent, cfg.Options.NoParentOwners)
+			}
+		})
+	}
+}
+
+func TestTreeApproversForPath(t *testing.T) {
+	tree, err := NewTree(map[string][]byte{
+		"OWNERS":                      []byte("approvers:\n  - RootA\n  - RootB\nreviewers:\n  - RevRoot\n"),
+		"pkg/net/OWNERS":              []byte("approvers:\n  - NetOwner\nreviewers:\n  - NetRev\n"),
+		"plugins/isolated/OWNERS":     []byte("options:\n  no_parent_owners: true\napprovers:\n  - PlugOwner\n"),
+		"plugins/isolated/sub/OWNERS": []byte("approvers:\n  - SubOwner\n"),
+	})
+	if err != nil {
+		t.Fatalf("failed to build tree: %v", err)
+	}
+
+	tests := []struct {
+		file string
+		want []string
+	}{
+		{file: "README.md", want: []string{"roota", "rootb"}},
+		{file: "pkg/net/dial.go", want: []string{"netowner", "roota", "rootb"}},
+		{file: "pkg/net/sub/foo.go", want: []string{"netowner", "roota", "rootb"}},
+		{file: "plugins/isolated/main.go", want: []string{"plugowner"}},
+		{file: "plugins/isolated/sub/a.go", want: []string{"plugowner", "subowner"}},
+		// OWNERS files and any file beneath an OWNERS directory segment require root OWNERS only
+		{file: "OWNERS", want: []string{"roota", "rootb"}},
+		{file: "pkg/net/OWNERS", want: []string{"roota", "rootb"}},
+		{file: "pkg/net/OWNERS/file.go", want: []string{"roota", "rootb"}},
+		{file: "plugins/isolated/OWNERS", want: []string{"roota", "rootb"}},
+		// all paths under .github always require root OWNERS only
+		{file: ".github/workflows/pr.yaml", want: []string{"roota", "rootb"}},
+		{file: ".github/CODEOWNERS", want: []string{"roota", "rootb"}},
+		{file: ".github/actions/build/action.yaml", want: []string{"roota", "rootb"}},
+		// non-canonical paths fail closed
+		{file: "/.github/workflows/sub/ci.yaml", want: nil},
+		{file: `.github\workflows\..\..\pkg\net\dial.go`, want: nil},
+		{file: "pkg/net/../api/foo.go", want: nil},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.file, func(t *testing.T) {
+			got := tree.ApproversForPath(tc.file)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("ApproversForPath(%q): expected %v, but got %v", tc.file, tc.want, got)
+			}
+		})
+	}
+
+	if !tree.IsRootApprover("ROOTA") {
+		t.Error("expected ROOTA to match root approver case-insensitively")
+	}
+	if tree.IsRootApprover("netowner") {
+		t.Error("expected netowner not to be root approver")
+	}
+	if !tree.IsAnyMember("netrev") {
+		t.Error("expected netrev to be recognized as member")
+	}
+	if tree.IsAnyMember("outsider") {
+		t.Error("expected outsider not to be recognized as member")
+	}
+}
+
+func TestNewTreeRequiresRootApprovers(t *testing.T) {
+	if _, err := NewTree(map[string][]byte{}); err == nil {
+		t.Fatal("expected error when root OWNERS is missing")
+	}
+	if _, err := NewTree(map[string][]byte{"OWNERS": []byte("reviewers:\n  - alice\n")}); err == nil {
+		t.Fatal("expected error when root OWNERS has no approvers")
+	}
+}
+
+var errFakeNotFound = errors.New("not found")
+
+type fakeRepoReader struct {
+	sha       string
+	entries   []gh.TreeEntry
+	dirTrees  map[string][]gh.TreeEntry
+	truncated bool
+	files     map[string][]byte
+	readPaths []string
+}
+
+func (f *fakeRepoReader) GetBranchHeadSHA(context.Context, string, string, string) (string, error) {
+	return f.sha, nil
+}
+
+func (f *fakeRepoReader) ListTree(context.Context, string, string, string) ([]gh.TreeEntry, bool, error) {
+	return f.entries, f.truncated, nil
+}
+
+func (f *fakeRepoReader) ListTreeNonRecursive(_ context.Context, _, _, treeSHA string) ([]gh.TreeEntry, bool, error) {
+	entries, ok := f.dirTrees[treeSHA]
+	if !ok {
+		return nil, false, errFakeNotFound
+	}
+	return entries, false, nil
+}
+
+func (f *fakeRepoReader) GetFileRaw(_ context.Context, _, _, _, filePath string) ([]byte, error) {
+	f.readPaths = append(f.readPaths, filePath)
+	b, ok := f.files[filePath]
+	if !ok {
+		return nil, errFakeNotFound
+	}
+	return b, nil
+}
+
+func (f *fakeRepoReader) IsNotFound(err error) bool {
+	return errors.Is(err, errFakeNotFound)
+}
+
+func TestLoadFromBranchTruncatedFallback(t *testing.T) {
+	r := &fakeRepoReader{
+		sha:       "abc123",
+		truncated: true,
+		dirTrees: map[string][]gh.TreeEntry{
+			"abc123": {
+				{Path: "OWNERS", Type: "blob", Mode: "100644", SHA: "b-root"},
+				{Path: "a", Type: "tree", Mode: "040000", SHA: "t-a"},
+				{Path: "sym", Type: "tree", Mode: "040000", SHA: "t-sym"},
+			},
+			"t-a": {
+				{Path: "b", Type: "tree", Mode: "040000", SHA: "t-b"},
+			},
+			"t-b": {
+				{Path: "OWNERS", Type: "blob", Mode: "100644", SHA: "b-ab"},
+			},
+			"t-sym": {
+				{Path: "OWNERS", Type: "blob", Mode: "120000", SHA: "b-sym"},
+			},
+		},
+		files: map[string][]byte{
+			"OWNERS":     []byte("approvers:\n  - root\n"),
+			"a/b/OWNERS": []byte("approvers:\n  - sub\n"),
+		},
+	}
+
+	// truncated with no changedPaths must fail closed
+	if _, _, err := LoadFromBranch(context.Background(), r, "o", "r", "main", nil); err == nil {
+		t.Fatal("expected error on truncated tree without changedPaths")
+	}
+
+	// truncated with changedPaths walks non-recursive trees and verifies mode 100644
+	sha, tree, err := LoadFromBranch(context.Background(), r, "o", "r", "main", []string{"a/b/c/file.go"})
+	if err != nil {
+		t.Fatalf("unexpected error loading truncated tree: %v", err)
+	}
+	if sha != "abc123" {
+		t.Errorf("expected sha abc123, but got %q", sha)
+	}
+	got := tree.ApproversForPath("a/b/c/file.go")
+	want := []string{"root", "sub"}
+	if !slices.Equal(got, want) {
+		t.Errorf("expected %v, but got %v", want, got)
+	}
+
+	// truncated tree rejects symlink OWNERS on an ancestor path
+	if _, _, err := LoadFromBranch(context.Background(), r, "o", "r", "main", []string{"sym/file.go"}); err == nil {
+		t.Fatal("expected symlink OWNERS in truncated tree to fail closed")
+	}
+}
+
+func TestCleanPathStrict(t *testing.T) {
+	invalid := []string{
+		"",
+		"a\x00b",
+		`a\b`,
+		`.github\..\pkg\net\a.go`,
+		"/a/b",
+		"a/b/",
+		"a//b",
+		".",
+		"./a",
+		"a/./b",
+		"..",
+		"../a",
+		"a/../b",
+	}
+	for _, p := range invalid {
+		if _, err := CleanPath(p); err == nil {
+			t.Errorf("expected CleanPath(%q) to fail", p)
+		}
+		if !IsRootOnlyPath(p) {
+			t.Errorf("expected IsRootOnlyPath(%q) to fail closed to true", p)
+		}
+	}
+	for _, p := range []string{"OWNERS", "README.md", "pkg/net/dial.go", ".github/dependabot.yml"} {
+		got, err := CleanPath(p)
+		if err != nil || got != p {
+			t.Errorf("CleanPath(%q) = (%q, %v)", p, got, err)
+		}
+	}
+}
+
+func TestLoadFromBranchModeAndAncestorScoping(t *testing.T) {
+	t.Run("rejects non-100644 candidate OWNERS and skips directories named OWNERS and unrelated paths", func(t *testing.T) {
+		for _, mode := range []string{"120000", "160000", "100755", ""} {
+			r := &fakeRepoReader{
+				sha: "abc",
+				entries: []gh.TreeEntry{
+					{Path: "OWNERS", Type: "blob", Mode: "100644"},
+					{Path: "sub/OWNERS", Type: "blob", Mode: mode},
+				},
+				files: map[string][]byte{
+					"OWNERS":     []byte("approvers:\n  - root\n"),
+					"sub/OWNERS": []byte("approvers:\n  - sub\n"),
+				},
+			}
+			if _, _, err := LoadFromBranch(context.Background(), r, "o", "r", "main", []string{"sub/file.go"}); err == nil {
+				t.Errorf("expected mode %q on ancestor candidate to be rejected", mode)
+			}
+			if _, _, err := LoadFromBranch(context.Background(), r, "o", "r", "main", []string{"other/file.go"}); err != nil {
+				t.Errorf("expected mode %q outside ancestor candidates not to block unrelated path, got %v", mode, err)
+			}
+			if _, _, err := LoadFromBranch(context.Background(), r, "o", "r", "main", nil); err == nil {
+				t.Errorf("expected mode %q to be rejected on full-tree load", mode)
+			}
+		}
+
+		// directory named OWNERS (type tree, mode 040000) does not fail loading
+		r := &fakeRepoReader{
+			sha: "abc",
+			entries: []gh.TreeEntry{
+				{Path: "OWNERS", Type: "blob", Mode: "100644"},
+				{Path: "pkg/OWNERS", Type: "tree", Mode: "040000"},
+			},
+			files: map[string][]byte{
+				"OWNERS": []byte("approvers:\n  - root\n"),
+			},
+		}
+		if _, _, err := LoadFromBranch(context.Background(), r, "o", "r", "main", []string{"pkg/file.go"}); err != nil {
+			t.Fatalf("expected directory named OWNERS to be skipped, got %v", err)
+		}
+		if _, _, err := LoadFromBranch(context.Background(), r, "o", "r", "main", nil); err != nil {
+			t.Fatalf("expected directory named OWNERS to be skipped on full load, got %v", err)
+		}
+	})
+
+	t.Run("loads only ancestor OWNERS when changedPaths is non-empty", func(t *testing.T) {
+		r := &fakeRepoReader{
+			sha: "abc",
+			entries: []gh.TreeEntry{
+				{Path: "OWNERS", Type: "blob", Mode: "100644"},
+				{Path: "pkg/net/OWNERS", Type: "blob", Mode: "100644"},
+				{Path: "vendor/broken/OWNERS", Type: "blob", Mode: "100644"},
+			},
+			files: map[string][]byte{
+				"OWNERS":               []byte("approvers:\n  - root\n"),
+				"pkg/net/OWNERS":       []byte("approvers:\n  - netowner\n"),
+				"vendor/broken/OWNERS": []byte("unknown_field: [1, 2]\n"),
+			},
+		}
+		_, tree, err := LoadFromBranch(context.Background(), r, "o", "r", "main", []string{"pkg/net/dial.go"})
+		if err != nil {
+			t.Fatalf("unexpected error with unrelated broken OWNERS: %v", err)
+		}
+		if want := []string{"OWNERS", "pkg/net/OWNERS"}; !slices.Equal(r.readPaths, want) {
+			t.Errorf("expected readPaths %v, got %v", want, r.readPaths)
+		}
+		if got, want := tree.ApproversForPath("pkg/net/dial.go"), []string{"netowner", "root"}; !slices.Equal(got, want) {
+			t.Errorf("expected approvers %v, got %v", want, got)
+		}
+		if _, _, err := LoadFromBranch(context.Background(), r, "o", "r", "main", []string{"vendor/broken/file.go"}); err == nil {
+			t.Fatal("expected error when ancestor OWNERS for changed path is invalid")
+		}
+	})
+
+	t.Run("LoadFromLocalDir rejects symlink OWNERS", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "real")
+		if err := os.WriteFile(target, []byte("approvers:\n  - root\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, "OWNERS")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadFromLocalDir(dir); err == nil {
+			t.Fatal("expected symlink OWNERS in local dir to fail")
+		}
+	})
+
+	t.Run("LoadFromLocalDir skips directory named OWNERS", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "OWNERS"), []byte("approvers:\n  - root\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "pkg", "OWNERS"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadFromLocalDir(dir); err != nil {
+			t.Fatalf("expected directory named OWNERS to be skipped, got %v", err)
+		}
+	})
+}

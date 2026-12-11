@@ -1,0 +1,151 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Reusable workflow for automated merge-queuing using substrate-merge-bot.
+# Mints the GitHub App token inside the same job because GitHub strips masked
+# values passed across job outputs into reusable workflow secrets.
+# Binds a job-level environment (default merge-bot) so callers keep
+# MERGE_BOT_CLIENT_ID and MERGE_BOT_PRIVATE_KEY out of repository secrets
+# (callers pass secrets: inherit because GitHub disallows environment on uses jobs).
+name: merge-queue
+on:
+  workflow_call:
+    inputs:
+      automation_repo:
+        description: repository hosting github-automation
+        type: string
+        default: agent-substrate/github-automation
+      automation_ref:
+        description: pinned commit SHA or v-prefixed version tag of github-automation to run
+        type: string
+        required: true
+      default_branch:
+        description: default branch for /enqueue OWNERS authorization
+        type: string
+        default: main
+      branches:
+        description: comma-separated path.Match branch patterns with optional ! exclusions (* does not match /) for branches with merge queues
+        type: string
+        default: main
+      check_name:
+        description: OWNERS Check Run name required before enqueuing
+        type: string
+        default: owners
+      owners_app_id:
+        description: numeric GitHub App ID of substrate-owners-bot
+        type: string
+        required: true
+      hold_label:
+        description: label that dequeues PRs
+        type: string
+        default: DO NOT MERGE
+      auto_merge:
+        description: use enablePullRequestAutoMerge instead of direct enqueuePullRequest
+        type: boolean
+        default: false
+      dequeue:
+        description: force dequeue regardless of check state
+        type: boolean
+        default: false
+      environment:
+        description: GitHub Actions environment holding MERGE_BOT_CLIENT_ID and MERGE_BOT_PRIVATE_KEY
+        type: string
+        default: merge-bot
+      dry_run:
+        description: evaluate without calling enqueuePullRequest or dequeuePullRequest
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  merge-queue:
+    environment:
+      name: ${{ inputs.environment }}
+      deployment: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate inputs
+        id: validate
+        env:
+          AUTOMATION_REPO: ${{ inputs.automation_repo }}
+          AUTOMATION_REF: ${{ inputs.automation_ref }}
+          DEFAULT_BRANCH: ${{ inputs.default_branch }}
+          BRANCHES: ${{ inputs.branches }}
+          ENVIRONMENT_NAME: ${{ inputs.environment }}
+        run: |
+          if [[ -z "${ENVIRONMENT_NAME}" || "${ENVIRONMENT_NAME}" =~ [[:space:]] ]]; then
+            echo "invalid environment: must be non-empty without whitespace" >&2
+            exit 1
+          fi
+          if [[ -z "${DEFAULT_BRANCH}" || "${DEFAULT_BRANCH}" =~ [[:space:]] ]]; then
+            echo "invalid default_branch: must be non-empty without whitespace" >&2
+            exit 1
+          fi
+          if [[ -z "${BRANCHES//[[:space:]]/}" ]]; then
+            echo "invalid branches: must be non-empty" >&2
+            exit 1
+          fi
+          if [[ ! "${AUTOMATION_REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "invalid automation_repo: expected owner/repo" >&2
+            exit 1
+          fi
+          if [[ ! "${AUTOMATION_REF}" =~ ^([0-9a-f]{40}|v[0-9]+(\.[0-9]+)*)$ ]]; then
+            echo "invalid automation_ref: expected 40-character lowercase hex SHA or v-prefixed version tag" >&2
+            exit 1
+          fi
+          if [[ "${AUTOMATION_REF}" == v* ]]; then
+            echo "checkout_ref=refs/tags/${AUTOMATION_REF}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "checkout_ref=${AUTOMATION_REF}" >> "${GITHUB_OUTPUT}"
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ${{ inputs.automation_repo }}
+          ref: ${{ steps.validate.outputs.checkout_ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build github-automation
+        run: go build -o "${RUNNER_TEMP}/github-automation" ./cmd/github-automation
+      - name: Mint substrate-merge-bot token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.MERGE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
+      - name: Run merge-queue
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          DEFAULT_BRANCH: ${{ inputs.default_branch }}
+          BRANCHES: ${{ inputs.branches }}
+          CHECK_NAME: ${{ inputs.check_name }}
+          OWNERS_APP_ID: ${{ inputs.owners_app_id }}
+          HOLD_LABEL: ${{ inputs.hold_label }}
+          AUTO_MERGE: ${{ inputs.auto_merge }}
+          FORCE_DEQUEUE: ${{ inputs.dequeue }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: >-
+          "${RUNNER_TEMP}/github-automation" merge-queue
+          --default-branch="${DEFAULT_BRANCH}"
+          --branches="${BRANCHES}"
+          --check-name="${CHECK_NAME}"
+          --owners-app-id="${OWNERS_APP_ID}"
+          --hold-label="${HOLD_LABEL}"
+          --auto-merge="${AUTO_MERGE}"
+          --dequeue="${FORCE_DEQUEUE}"
+          --dry-run="${DRY_RUN}"

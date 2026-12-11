@@ -1,0 +1,50 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Optional scheduled and OWNERS-push sweep caller. Copy into
+# <consuming-repo>/.github/workflows/owners-sweep.yaml on the default branch and
+# replace <PINNED_SHA> (40-character commit SHA or floating version tag such as v1)
+# and <OWNERS_BOT_APP_ID>. Pair the refs/tags/v* tag ruleset in github-automation
+# with a branch ruleset blocking creation of refs/heads/v* (GitHub disallows
+# refs/tags/ on reusable workflow uses:, while actions/checkout resolves v* via
+# refs/tags/).
+# On public repos using a scoped repository Actions policy (actions/policies),
+# include schedule and push in allowed_events if this workflow is restricted.
+name: owners-sweep
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+    - cron: '17 7 * * *'
+  push:
+    branches: [main]
+    paths: ['**/OWNERS']
+
+permissions: {}
+
+jobs:
+  owners-sweep:
+    concurrency:
+      group: ${{ github.workflow }}
+      cancel-in-progress: false
+    uses: agent-substrate/github-automation/.github/workflows/owners-check.yaml@<PINNED_SHA>
+    with:
+      automation_ref: <PINNED_SHA>
+      # comma-separated path.Match branch patterns with optional ! exclusions
+      # (* does not match /); keep aligned with the require-owners ruleset.
+      branches: main,release-*,!release-0.*,!release-1.0
+      owners_app_id: "<OWNERS_BOT_APP_ID>"
+      sweep: true
+      since: ${{ (github.event_name == 'push' || github.event.schedule == '17 7 * * *') && '0s' || '45m' }}
+    # Store OWNERS_BOT_CLIENT_ID and OWNERS_BOT_PRIVATE_KEY only in the owners-bot environment.
+    secrets: inherit

@@ -1,0 +1,87 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Copy into <consuming-repo>/.github/workflows/merge-queue.yaml and replace <PINNED_SHA>
+# (40-character commit SHA or floating version tag such as v1) and <OWNERS_BOT_APP_ID>
+# (unquoted integer in if:, quoted string in with.owners_app_id).
+# Pair the refs/tags/v* tag ruleset in github-automation with a branch ruleset
+# blocking creation of refs/heads/v* (GitHub disallows refs/tags/ on reusable
+# workflow uses:, while actions/checkout resolves v* via refs/tags/).
+# Since GitHub's December 2025 change, pull_request_target loads workflow YAML and
+# resolves GITHUB_REF and environment branch policies from the default branch
+# regardless of PR base branch (like check_run and workflow_run). Match every
+# merge-queue-enabled target branch in with.branches.
+name: merge-queue
+on:
+  check_run:
+    types: [created, completed]
+  workflow_run:
+    # multi-workflow repos: list each required CI workflow name here and allow its
+    # exact name and .github/workflows/<file>.yaml path in jobs.merge-queue.if.
+    workflows: [pr-workflow]
+    types: [completed]
+  pull_request_target:
+    types: [labeled, unlabeled, ready_for_review, converted_to_draft]
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  merge-queue:
+    # keep concurrency at job level so filtered events do not occupy pending slots.
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.head.sha || github.event.check_run.head_sha || github.event.workflow_run.head_sha || (github.event.issue.number && format('pr-{0}', github.event.issue.number)) || github.sha }}
+      cancel-in-progress: false
+    # react to substrate-owners-bot's "owners" check run (matched by numeric app id),
+    # pull_request pr-workflow completion matched by exact name and path (GITHUB_TOKEN
+    # runs do not emit check_suite), hold/draft PR changes, or /enqueue PR comments.
+    if: >-
+      github.actor != 'substrate-merge-bot[bot]' &&
+      ((github.event_name == 'check_run' &&
+        github.event.check_run.name == 'owners' &&
+        github.event.check_run.app.id == <OWNERS_BOT_APP_ID> &&
+        !startsWith(github.event.check_run.check_suite.head_branch, 'gh-readonly-queue/')) ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.name == 'pr-workflow' &&
+        github.event.workflow_run.path == '.github/workflows/pr-workflow.yaml' &&
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.conclusion == 'success') ||
+       (github.event_name == 'pull_request_target' &&
+        github.actor != 'substrate-owners-bot[bot]' &&
+        (github.event.action == 'ready_for_review' ||
+         github.event.action == 'converted_to_draft' ||
+         github.event.label.name == 'DO NOT MERGE')) ||
+       (github.event_name == 'issue_comment' &&
+        github.event.action == 'created' &&
+        github.event.issue.pull_request &&
+        github.actor != 'substrate-owners-bot[bot]' &&
+        !endsWith(github.actor, '[bot]') &&
+        contains(github.event.comment.body, '/enqueue')))
+    uses: agent-substrate/github-automation/.github/workflows/merge-queue.yaml@<PINNED_SHA>
+    with:
+      automation_ref: <PINNED_SHA>
+      # comma-separated path.Match branch patterns with optional ! exclusions
+      # (* does not match /) matching branches with merge queues enabled.
+      branches: main,release-*,!release-0.*,!release-1.0
+      owners_app_id: "<OWNERS_BOT_APP_ID>"
+    # Store MERGE_BOT_CLIENT_ID and MERGE_BOT_PRIVATE_KEY only in the merge-bot
+    # environment (not repository secrets). Custom deployment branch policies have
+    # no exclude syntax, so release-* admits excluded branches (release-0.*,
+    # release-1.0) and newly created release-* branches; keep rules no wider than
+    # branches whose .github/** is root-gated (list exact active protected branches,
+    # or lock frozen branches and restrict release-* creation). release-* can be
+    # removed once default-branch pull_request_target resolution is confirmed on a
+    # live release-branch PR.
+    secrets: inherit
