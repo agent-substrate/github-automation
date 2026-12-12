@@ -6,9 +6,9 @@ For exact parsing rules and edge cases, see [pr-gate](pr-gate.md), [owners](owne
 
 ## Opening A Pull Request (Authors)
 
-1. **Link an open issue labeled `ready-for-pr`.** Put a same-repo reference such as `Fixes #1234`, `Closes #1234`, or `Refs #1234` in the pull request description (outside fenced code blocks and HTML comments). Cross-repo links do not count.
+1. **Link an open issue labeled `ready-for-pr` (on repositories using `pr-gate`).** `pr-gate` is opt-in per repository (used on core repositories like `substrate`, not necessarily on templates or plugin repositories). Where enabled, put a same-repo reference such as `Fixes #1234`, `Closes #1234`, or `Refs #1234` in the pull request description (outside fenced code blocks and HTML comments). Cross-repo links do not count.
    - Pull requests from root `OWNERS` approvers, pull requests from `dependabot[bot]`, pull requests carrying `skip-issue-check`, and `release-*` cherry-picks that reference a merged default-branch pull request (opened by its original author or by any `OWNERS` member) do not need a linked issue.
-   - On repositories running `pr-gate` with enforcement enabled (`dry_run: false`), pull requests without a qualifying issue are closed and their CI runs are cancelled. Non-collaborators cannot reopen a pull request closed by `github-actions[bot]`; open a new pull request once the issue has `ready-for-pr`.
+   - When enforcement is enabled (`dry_run: false`), pull requests without a qualifying issue are closed and their CI runs are cancelled. Non-collaborators cannot reopen a pull request closed by `github-actions[bot]`; open a new pull request once the issue has `ready-for-pr`.
 2. **Wait for CI on first-time fork pull requests.** GitHub holds workflow runs in `action_required` until a reviewer posts `/ok-to-test`.
 3. **Check the `owners` status check.** While approval is missing or the pull request is held, the `owners` check stays pending (`queued`). Open its **Details** page to see which changed paths still need approval, which GitHub handles can approve each path, and why any review was ignored.
 4. **Keep approvals fresh.** Pushing new commits or changing the target base branch invalidates earlier approvals. Wait for an eligible approver to review the updated head commit.

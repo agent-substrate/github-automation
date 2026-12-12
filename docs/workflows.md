@@ -1,6 +1,6 @@
 # Reusable Workflows
 
-Reusable workflows live under `.github/workflows/`. Caller templates live under `examples/caller-workflows/`.
+Reusable workflows live under `.github/workflows/`. Caller templates live under `examples/caller-workflows/`. See [docs/architecture.md](architecture.md) for the trust model and tradeoffs, and [docs/onboarding.md](onboarding.md) for the repo onboarding checklist.
 
 ## Architecture
 
@@ -46,7 +46,7 @@ Reusable workflows live under `.github/workflows/`. Caller templates live under 
    hack/release.sh move-v1 <commit-sha>
    ```
 
-   Target repositories reference `@v1`, so they pick up the updated workflow automatically. They only need pull requests when a caller file's own `on:` triggers, `if:` filter, or required inputs change (such as adding a workflow to `ci_workflows`), or for a breaking `v2` tag. When changing the dispatch contract between `nudge.yaml` and `runner-reconcile.yaml`, roll out an additive release first, or update `automation-runner` and `v1` together.
+   Target repositories in both `agent-substrate` and `agent-substrate-plugins` reference `@v1`, so moving `v1` rolls out to every `@v1`-pinned repository across both organizations simultaneously. Target repositories only need pull requests when a caller file's own `on:` triggers, `if:` filter, or required inputs change (such as adding a workflow to `ci_workflows`), or for a breaking `v2` tag. When changing the dispatch contract between `nudge.yaml` and `runner-reconcile.yaml`, roll out an additive release first, or update `automation-runner` and `v1` together.
 
 4. **Purge superseded `automation-runner` runs after security fixes or opt-outs.** Existing runs check `github.run_attempt == 1`, and deleting older completed runs removes any history predating a runner fix or adding a repository to `exclude`:
 
@@ -110,7 +110,7 @@ Other organizations such as `agent-substrate-plugins` reuse `agent-substrate/git
 
 ## Triggers, Concurrency, And Sweeps
 
-- Keep `automation-nudge.yaml` and `owners-review-trigger.yaml` aligned across the default branch and active `release-*` branches because `merge_group` loads from `merge_group.head_sha` and `pull_request_review` loads from `refs/pull/N/merge`. When enabling the `owners-review-trigger` `conclusion` filter in `automation-nudge.yaml`, deploy the updated `owners-review-trigger.yaml` to the default branch and all active `release-*` branches first so existing PRs do not complete as `skipped`.
+- Keep `automation-nudge.yaml` and `owners-review-trigger.yaml` aligned across the default branch and active `release-*` branches because `merge_group` loads from `merge_group.head_sha` and `pull_request_review` loads from `refs/pull/N/merge`. Repositories with managed `release-*` branches must also widen `push.branches` in `automation-nudge.yaml` to match their managed branch patterns so `OWNERS` pushes on release branches trigger sweeps. When enabling the `owners-review-trigger` `conclusion` filter in `automation-nudge.yaml`, deploy the updated `owners-review-trigger.yaml` to the default branch and all active `release-*` branches first so existing PRs do not complete as `skipped`.
 - Dispatch modes are mutually exclusive: `reconcile` (`head_sha`), `merge-queue` (`head_sha`, or `pr` with `comment_id`), `merge-group` (`base_ref` and `merge_group_head`), and `sweep` (no target fields).
 - On `pull_request_target` `synchronize`, `nudge.yaml` sends a second `reconcile` dispatch for `event.before` when it differs from `head.sha`, so each SHA serializes in its own concurrency group.
 - `runner-reconcile.yaml` sets `concurrency` per job (`owners-<key>` and `mq-<key>`) with `cancel-in-progress: false`.

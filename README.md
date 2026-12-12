@@ -8,18 +8,21 @@ Go CLI and reusable GitHub Actions workflows for PR automation across Agent Subs
 - `merge-queue`: enqueues approved pull requests pinned to `expectedHeadOid`, handles `/enqueue` comments fetched live by comment ID and authorized via default-branch `OWNERS`, and dequeues on `DO NOT MERGE`, draft, or revoked approval via `substrate-merge-bot`.
 - `runner-config`: validates `automation-runner`'s default-in `repos.json`, filters installed or org repositories against `exclude`, and resolves untrusted `workflow_dispatch` inputs.
 
-`owners-check` and `merge-queue` run exclusively from an org-admin-only `automation-runner` repository holding the `substrate-owners-bot` and `substrate-merge-bot` keys. Managed repositories only call `nudge.yaml` with an `actions:write`-only doorbell App installed on `automation-runner`.
+`owners-check` and `merge-queue` run exclusively from an org-admin-only `automation-runner` repository ([`agent-substrate/automation-runner`](https://github.com/agent-substrate/automation-runner) and [`agent-substrate-plugins/automation-runner`](https://github.com/agent-substrate-plugins/automation-runner)) holding the `owners-bot` and `merge-bot` keys. Managed repositories only call `nudge.yaml` with an `actions:write`-only doorbell App installed on `automation-runner`.
 
-Admin-only repository and org settings (such as per-branch merge queue rulesets for `release-X.Y` branches) live in `agent-substrate/github-admin`.
+Admin-only repository and org settings (such as per-branch merge queue rulesets for `release-X.Y` branches) live in [`agent-substrate/github-admin`](https://github.com/agent-substrate/github-admin).
 
 ## Documentation
 
 - [docs/using.md](docs/using.md): contributor, reviewer, and approver guide for pull requests, reviews, holds, and slash commands.
+- [docs/architecture.md](docs/architecture.md): system architecture, trust boundaries, credential separation, threat model, and documented tradeoffs.
+- [docs/onboarding.md](docs/onboarding.md): repository onboarding and offboarding checklist.
 - [docs/pr-gate.md](docs/pr-gate.md): issue-linking keywords, exemptions, dry-run and closing behavior.
 - [docs/owners.md](docs/owners.md): `OWNERS` syntax, inheritance, review rules, Check Run states, and `merge_group` verification.
 - [docs/merge-queue.md](docs/merge-queue.md): reconciliation, shared head SHAs, queued sweeps, hold handling, and fork workflow caveats.
 - [docs/commands.md](docs/commands.md): `/retest`, `/ok-to-test`, and `/enqueue` parsing and authorization.
 - [docs/workflows.md](docs/workflows.md): doorbell architecture, pinning, release verification, releasing and upgrading, environments and secrets, `repos.json`, sweeps, and Actions constraints.
+- [SECURITY.md](SECURITY.md): vulnerability reporting policy for Agent Substrate GitHub automation and admin repositories.
 
 ## Local Usage
 
