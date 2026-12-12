@@ -68,13 +68,19 @@ func TestParseCommands(t *testing.T) {
 }
 
 type fakeClient struct {
-	pr        *gh.PullRequest
-	runs      []gh.WorkflowRun
-	owners    map[string][]byte
-	rerunErrs map[int64]error
-	reran     []int64
-	reranAll  []int64
-	approved  []int64
+	pr               *gh.PullRequest
+	prSeq            []*gh.PullRequest
+	prCalls          int
+	lastForcePush    time.Time
+	forcePushSeq     []time.Time
+	forcePushCalls   int
+	forcePushErr     error
+	runs             []gh.WorkflowRun
+	owners           map[string][]byte
+	rerunErrs        map[int64]error
+	reran            []int64
+	reranAll         []int64
+	approved         []int64
 }
 
 func (f *fakeClient) GetBranchHeadSHA(context.Context, string, string, string) (string, error) {
@@ -99,7 +105,29 @@ func (f *fakeClient) GetFileRaw(_ context.Context, _, _, _, p string) ([]byte, e
 }
 func (f *fakeClient) IsNotFound(error) bool { return false }
 func (f *fakeClient) GetPullRequest(context.Context, string, string, int) (*gh.PullRequest, error) {
+	if len(f.prSeq) > 0 {
+		idx := f.prCalls
+		f.prCalls++
+		if idx >= len(f.prSeq) {
+			idx = len(f.prSeq) - 1
+		}
+		return f.prSeq[idx], nil
+	}
 	return f.pr, nil
+}
+func (f *fakeClient) LatestHeadRefForcePushedAt(context.Context, string, string, int) (time.Time, error) {
+	if f.forcePushErr != nil {
+		return time.Time{}, f.forcePushErr
+	}
+	if len(f.forcePushSeq) > 0 {
+		idx := f.forcePushCalls
+		f.forcePushCalls++
+		if idx >= len(f.forcePushSeq) {
+			idx = len(f.forcePushSeq) - 1
+		}
+		return f.forcePushSeq[idx], nil
+	}
+	return f.lastForcePush, nil
 }
 func (f *fakeClient) ListWorkflowRunsForHeadSHA(context.Context, string, string, string) ([]gh.WorkflowRun, error) {
 	return f.runs, nil
@@ -132,8 +160,9 @@ func TestRunRetest(t *testing.T) {
 	commentTime := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
 	pr := &gh.PullRequest{
 		Number: 12, State: "open", Commits: 1,
-		User: gh.User{ID: 5, Login: "author"},
-		Head: gh.PullRequestRef{Ref: "feat", SHA: "abc", Repo: headRepo},
+		CreatedAt: commentTime.Add(-10 * time.Minute),
+		User:      gh.User{ID: 5, Login: "author"},
+		Head:      gh.PullRequestRef{Ref: "feat", SHA: "abc", Repo: headRepo},
 	}
 	runs := []gh.WorkflowRun{
 		{ID: 1, Name: "pr-workflow", Path: ".github/workflows/pr-workflow.yaml", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "completed", Conclusion: "failure"},
@@ -252,6 +281,67 @@ func TestRunRetest(t *testing.T) {
 		}
 		if res2.Authorized || len(fcOwn.approved) != 0 || res2.SkippedCause != "PR author cannot self-approve fork workflow runs with /ok-to-test" {
 			t.Errorf("expected PR author /ok-to-test to be rejected, got res=%+v approved=%v", res2, fcOwn.approved)
+		}
+
+		// pre-seeded run from before PR creation is rejected
+		prePRRuns := []gh.WorkflowRun{
+			{ID: 20, Name: "pr-workflow", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "action_required", CreatedAt: pr.CreatedAt.Add(-time.Second)},
+		}
+		fcPrePR := &fakeClient{pr: pr, runs: prePRRuns, owners: ownersFiles}
+		resPre, err := Run(context.Background(), fcPrePR, Options{
+			Owner: "o", Repo: "r", PRNumber: 12,
+			CommentAuthor: "area-rev", CommentAuthorID: 10, CommentBody: "/ok-to-test", CommentCreatedAt: commentTime,
+		})
+		if err != nil || len(resPre.ApprovedIDs) != 0 || len(fcPrePR.approved) != 0 {
+			t.Fatalf("expected run created before PR to be skipped, res=%+v err=%v", resPre, err)
+		}
+
+		// force-push at or after comment skips /ok-to-test completely
+		fcAfterFP := &fakeClient{pr: pr, runs: forkRuns, owners: ownersFiles, lastForcePush: commentTime}
+		resFP, err := Run(context.Background(), fcAfterFP, Options{
+			Owner: "o", Repo: "r", PRNumber: 12,
+			CommentAuthor: "area-rev", CommentAuthorID: 10, CommentBody: "/ok-to-test", CommentCreatedAt: commentTime,
+		})
+		if err != nil || len(resFP.ApprovedIDs) != 0 || resFP.SkippedCause == "" {
+			t.Fatalf("expected force-push at/after comment to skip approval, res=%+v err=%v", resFP, err)
+		}
+
+		// run predating an earlier force-push (swap back via fast-forward) is skipped, while newer run is approved
+		fpTime := commentTime.Add(-30 * time.Second)
+		fpRuns := []gh.WorkflowRun{
+			{ID: 21, Name: "stale-pre-fp", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "action_required", CreatedAt: fpTime.Add(-time.Second)},
+			{ID: 22, Name: "fresh-post-fp", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "action_required", CreatedAt: fpTime},
+		}
+		fcPreFP := &fakeClient{pr: pr, runs: fpRuns, owners: ownersFiles, lastForcePush: fpTime}
+		resPreFP, err := Run(context.Background(), fcPreFP, Options{
+			Owner: "o", Repo: "r", PRNumber: 12,
+			CommentAuthor: "area-rev", CommentAuthorID: 10, CommentBody: "/ok-to-test", CommentCreatedAt: commentTime,
+		})
+		if err != nil || !slices.Equal(resPreFP.ApprovedIDs, []int64{22}) {
+			t.Fatalf("expected only run 22 at/after force-push to be approved, res=%+v err=%v", resPreFP, err)
+		}
+
+		// head SHA swap between initial fetch and pre-approve re-check aborts approval
+		movedPR := *pr
+		movedPR.Head.SHA = "evilsha"
+		fcRace := &fakeClient{prSeq: []*gh.PullRequest{pr, &movedPR}, runs: forkRuns, owners: ownersFiles}
+		resRace, err := Run(context.Background(), fcRace, Options{
+			Owner: "o", Repo: "r", PRNumber: 12,
+			CommentAuthor: "area-rev", CommentAuthorID: 10, CommentBody: "/ok-to-test", CommentCreatedAt: commentTime,
+		})
+		if err != nil || len(resRace.ApprovedIDs) != 0 || len(fcRace.approved) != 0 {
+			t.Fatalf("expected head SHA swap before approval to abort, res=%+v err=%v", resRace, err)
+		}
+
+		// missing PR CreatedAt fails closed
+		noCreatedPR := *pr
+		noCreatedPR.CreatedAt = time.Time{}
+		fcNoCreated := &fakeClient{pr: &noCreatedPR, runs: forkRuns, owners: ownersFiles}
+		if _, err := Run(context.Background(), fcNoCreated, Options{
+			Owner: "o", Repo: "r", PRNumber: 12,
+			CommentAuthor: "area-rev", CommentAuthorID: 10, CommentBody: "/ok-to-test", CommentCreatedAt: commentTime,
+		}); err == nil {
+			t.Fatal("expected error when pr.CreatedAt is zero")
 		}
 	})
 }

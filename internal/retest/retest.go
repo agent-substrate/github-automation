@@ -43,6 +43,7 @@ var DefaultExcludedWorkflows = []string{
 type Client interface {
 	owners.RepoReader
 	GetPullRequest(ctx context.Context, owner, repo string, number int) (*gh.PullRequest, error)
+	LatestHeadRefForcePushedAt(ctx context.Context, owner, repo string, number int) (time.Time, error)
 	ListWorkflowRunsForHeadSHA(ctx context.Context, owner, repo, headSHA string) ([]gh.WorkflowRun, error)
 	RerunFailedJobs(ctx context.Context, owner, repo string, runID int64) error
 	RerunWorkflowRun(ctx context.Context, owner, repo string, runID int64) error
@@ -173,37 +174,66 @@ func Run(ctx context.Context, client Client, opts Options) (*Result, error) {
 			res.SkippedCause = "PR author cannot self-approve fork workflow runs with /ok-to-test"
 		} else if opts.CommentCreatedAt.IsZero() {
 			errs = append(errs, errors.New("comment created_at is required for /ok-to-test"))
+		} else if pr.CreatedAt.IsZero() {
+			errs = append(errs, errors.New("PR created_at is required for /ok-to-test"))
 		} else {
 			res.Authorized = true
-			runs, err := loadRuns()
-			if err != nil {
-				errs = append(errs, err)
+			lastForcePush, fpErr := client.LatestHeadRefForcePushedAt(ctx, opts.Owner, opts.Repo, pr.Number)
+			if fpErr != nil {
+				errs = append(errs, fmt.Errorf("failed to check force-push history for PR #%d: %w", pr.Number, fpErr))
+			} else if !lastForcePush.IsZero() && !lastForcePush.Before(opts.CommentCreatedAt) {
+				res.SkippedCause = "PR head was force-pushed at or after /ok-to-test comment"
 			} else {
-				var toApprove []int64
-				for _, run := range runs {
-					if run.ID == opts.CurrentRunID || !isAwaitingApproval(run) {
-						continue
-					}
-					if run.Event != "pull_request" && run.Event != "pull_request_review" {
-						continue
-					}
-					if !matchesPRHead(run, pr, false) {
-						continue
-					}
-					if run.CreatedAt.IsZero() || run.CreatedAt.After(opts.CommentCreatedAt) {
-						continue
-					}
-					toApprove = append(toApprove, run.ID)
-				}
-				slices.Sort(toApprove)
-				for _, id := range toApprove {
-					if !opts.DryRun {
-						if err := client.ApproveWorkflowRun(ctx, opts.Owner, opts.Repo, id); err != nil {
-							errs = append(errs, fmt.Errorf("failed to approve workflow run %d: %w", id, err))
+				runs, err := loadRuns()
+				if err != nil {
+					errs = append(errs, err)
+				} else {
+					var toApprove []int64
+					for _, run := range runs {
+						if run.ID == opts.CurrentRunID || !isAwaitingApproval(run) {
 							continue
 						}
+						if run.Event != "pull_request" && run.Event != "pull_request_review" {
+							continue
+						}
+						if !matchesPRHead(run, pr, run.Event == "pull_request") {
+							continue
+						}
+						if run.CreatedAt.IsZero() || run.CreatedAt.After(opts.CommentCreatedAt) || run.CreatedAt.Before(pr.CreatedAt) {
+							continue
+						}
+						if !lastForcePush.IsZero() && run.CreatedAt.Before(lastForcePush) {
+							continue
+						}
+						toApprove = append(toApprove, run.ID)
 					}
-					res.ApprovedIDs = append(res.ApprovedIDs, id)
+					slices.Sort(toApprove)
+					if len(toApprove) > 0 {
+						// re-verify head SHA and force-push timeline immediately before approving
+						prNow, err := client.GetPullRequest(ctx, opts.Owner, opts.Repo, pr.Number)
+						if err != nil {
+							errs = append(errs, fmt.Errorf("failed to re-verify PR #%d before /ok-to-test approval: %w", pr.Number, err))
+							toApprove = nil
+						} else if prNow.State != "open" || !strings.EqualFold(prNow.Head.SHA, pr.Head.SHA) {
+							res.SkippedCause = "PR state or head SHA changed before /ok-to-test approval"
+							toApprove = nil
+						} else if fpNow, err := client.LatestHeadRefForcePushedAt(ctx, opts.Owner, opts.Repo, pr.Number); err != nil {
+							errs = append(errs, fmt.Errorf("failed to re-verify force-push history for PR #%d: %w", pr.Number, err))
+							toApprove = nil
+						} else if !fpNow.Equal(lastForcePush) {
+							res.SkippedCause = "PR head was force-pushed before /ok-to-test approval"
+							toApprove = nil
+						}
+					}
+					for _, id := range toApprove {
+						if !opts.DryRun {
+							if err := client.ApproveWorkflowRun(ctx, opts.Owner, opts.Repo, id); err != nil {
+								errs = append(errs, fmt.Errorf("failed to approve workflow run %d: %w", id, err))
+								continue
+							}
+						}
+						res.ApprovedIDs = append(res.ApprovedIDs, id)
+					}
 				}
 			}
 		}

@@ -466,6 +466,7 @@ type PullRequest struct {
 	Body         string         `json:"body"`
 	Draft        bool           `json:"draft"`
 	Merged       bool           `json:"merged"`
+	CreatedAt    time.Time      `json:"created_at"`
 	AutoMerge    *AutoMerge     `json:"auto_merge,omitempty"`
 	User         User           `json:"user"`
 	Head         PullRequestRef `json:"head"`
@@ -863,20 +864,30 @@ func (c *Client) ListPullRequestReviews(ctx context.Context, owner, repo string,
 // LatestBaseRefChangedAt returns the timestamp of the latest base_ref_changed
 // timeline event on a PR, or the zero time if none exists.
 func (c *Client) LatestBaseRefChangedAt(ctx context.Context, owner, repo string, number int) (time.Time, error) {
-	const q = `query($owner: String!, $repo: String!, $number: Int!) {
+	return c.latestTimelineEventAt(ctx, owner, repo, number, "BASE_REF_CHANGED_EVENT", "BaseRefChangedEvent", "base_ref_changed")
+}
+
+// LatestHeadRefForcePushedAt returns the timestamp of the latest head_ref_force_pushed
+// timeline event on a PR, or the zero time if none exists.
+func (c *Client) LatestHeadRefForcePushedAt(ctx context.Context, owner, repo string, number int) (time.Time, error) {
+	return c.latestTimelineEventAt(ctx, owner, repo, number, "HEAD_REF_FORCE_PUSHED_EVENT", "HeadRefForcePushedEvent", "head_ref_force_pushed")
+}
+
+func (c *Client) latestTimelineEventAt(ctx context.Context, owner, repo string, number int, itemType, wantTypeName, label string) (time.Time, error) {
+	q := fmt.Sprintf(`query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
-      timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 1) {
+      timelineItems(itemTypes: [%s], last: 1) {
         nodes {
           __typename
-          ... on BaseRefChangedEvent {
+          ... on %s {
             createdAt
           }
         }
       }
     }
   }
-}`
+}`, itemType, wantTypeName)
 	type timelineNode struct {
 		TypeName  string `json:"__typename"`
 		CreatedAt string `json:"createdAt"`
@@ -911,21 +922,21 @@ func (c *Client) LatestBaseRefChangedAt(ctx context.Context, owner, repo string,
 		return time.Time{}, nil
 	}
 	if len(items.Nodes) > 1 {
-		return time.Time{}, fmt.Errorf("PR #%d returned %d base_ref_changed nodes for last: 1; failing closed", number, len(items.Nodes))
+		return time.Time{}, fmt.Errorf("PR #%d returned %d %s nodes for last: 1; failing closed", number, len(items.Nodes), label)
 	}
 	node := items.Nodes[0]
 	if node == nil {
-		return time.Time{}, fmt.Errorf("PR #%d returned null base_ref_changed node; failing closed", number)
+		return time.Time{}, fmt.Errorf("PR #%d returned null %s node; failing closed", number, label)
 	}
-	if node.TypeName != "BaseRefChangedEvent" {
+	if node.TypeName != wantTypeName {
 		return time.Time{}, fmt.Errorf("PR #%d returned unexpected timeline node type %q; failing closed", number, node.TypeName)
 	}
 	if node.CreatedAt == "" {
-		return time.Time{}, fmt.Errorf("PR #%d base_ref_changed timeline event is missing createdAt; failing closed", number)
+		return time.Time{}, fmt.Errorf("PR #%d %s timeline event is missing createdAt; failing closed", number, label)
 	}
 	ts, err := time.Parse(time.RFC3339, node.CreatedAt)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("PR #%d invalid base_ref_changed createdAt %q: %w", number, node.CreatedAt, err)
+		return time.Time{}, fmt.Errorf("PR #%d invalid %s createdAt %q: %w", number, label, node.CreatedAt, err)
 	}
 	return ts, nil
 }

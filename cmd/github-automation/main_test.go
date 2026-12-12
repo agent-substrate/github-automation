@@ -91,7 +91,7 @@ func TestRecordedEventReplay(t *testing.T) {
 			_, _ = w.Write([]byte(`{"id":3,"name":"new-name","owner":{"login":"agent-substrate"}}`))
 		case r.URL.Path == "/repos/agent-substrate/substrate/pulls/42":
 			_, _ = w.Write([]byte(`{
-				"number":42,"node_id":"PR_42","state":"open","body":"Fixes #100\n","commits":1,"changed_files":1,
+				"number":42,"node_id":"PR_42","state":"open","created_at":"2026-12-09T02:55:00Z","body":"Fixes #100\n","commits":1,"changed_files":1,
 				"user":{"id":10,"login":"contrib","type":"User"},
 				"base":{"ref":"main","sha":"stale000"},
 				"head":{"ref":"fix","sha":"forksha42","repo":{"full_name":"contrib/substrate"}}
@@ -266,6 +266,15 @@ func TestRecordedEventReplay(t *testing.T) {
 		}
 		if !gotApprovedRun || !gotReranRun {
 			t.Errorf("expected approve=%v rerun=%v to both be true", gotApprovedRun, gotReranRun)
+		}
+
+		edited := writeEvent("comment-edited.json", `{"action":"edited","issue":{"number":42,"pull_request":{"url":"x"}},"comment":{"body":"/ok-to-test","created_at":"2026-12-09T03:05:00Z","user":{"id":20,"login":"netowner","type":"User"}}}`)
+		out.Reset()
+		if err := run(context.Background(), []string{"retest", "--event-path=" + edited}, &out, &errBuf); err != nil {
+			t.Fatalf("retest edited issue_comment failed: %v", err)
+		}
+		if !strings.Contains(out.String(), `Ignoring issue_comment action "edited"`) {
+			t.Errorf("expected edited issue_comment ignored, got %q", out.String())
 		}
 	})
 

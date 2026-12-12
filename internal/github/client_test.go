@@ -533,6 +533,17 @@ func TestClientHardening(t *testing.T) {
 				}
 			})
 		}
+
+		// LatestHeadRefForcePushedAt uses the same fail-closed timeline decoder for HeadRefForcePushedEvent
+		srvFP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[{"__typename":"HeadRefForcePushedEvent","createdAt":"2026-12-09T02:00:00Z"}]}}}}}`))
+		}))
+		defer srvFP.Close()
+		cFP := NewClient("tok", WithGraphQLURL(srvFP.URL))
+		gotFP, err := cFP.LatestHeadRefForcePushedAt(context.Background(), "o", "r", 7)
+		if err != nil || !gotFP.Equal(wantTS) {
+			t.Fatalf("LatestHeadRefForcePushedAt got (%v, %v), want (%v, nil)", gotFP, err, wantTS)
+		}
 	})
 
 	t.Run("retries GraphQLQuery, HTTP 403 with Retry-After, and transient transport errors", func(t *testing.T) {
