@@ -16,14 +16,13 @@
 # Cherry-pick this file to active release-* branches alongside automation-nudge.yaml,
 # because pull_request_review loads from refs/pull/N/merge.
 #
-# Filters out COMMENTED reviews and non-member/non-collaborator submitted reviews
-# before runner allocation (except on first-time fork PRs held in action_required,
-# where GitHub holds the run before evaluating job if:), while always allowing
-# dismissed reviews so revocations are never dropped. Emits a successful
-# workflow_run so automation-nudge.yaml dispatches reconcile.
+# Filters out COMMENTED reviews before runner allocation (except on first-time
+# fork PRs held in action_required, where GitHub holds the run before evaluating
+# job if:) and emits a successful workflow_run on approval, changes_requested,
+# or dismissal so automation-nudge.yaml dispatches reconcile.
 #
-# GitHub reports private org members as CONTRIBUTOR/NONE in author_association;
-# scheduled sweeps still reconcile reviews from private or external OWNERS approvers.
+# Do not filter on github.event.review.author_association here: GitHub reports
+# private organization members as CONTRIBUTOR/NONE on pull_request_review.
 # Roll out this file to the default branch and active release-* branches before
 # enabling the conclusion filter in automation-nudge.yaml.
 name: owners-review-trigger
@@ -35,10 +34,7 @@ permissions: {}
 
 jobs:
   trigger:
-    if: >-
-      github.event.action == 'dismissed' ||
-      (github.event.review.state != 'commented' &&
-       contains(fromJson('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association))
+    if: github.event.action == 'dismissed' || github.event.review.state != 'commented'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

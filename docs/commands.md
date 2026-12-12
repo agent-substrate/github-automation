@@ -7,7 +7,7 @@ Comment handlers read the webhook JSON payload directly from `GITHUB_EVENT_PATH`
 - Commands must appear alone on their own line (case-insensitive, leading and trailing whitespace trimmed). Lines with trailing arguments are ignored.
 - Fenced code blocks, HTML comments, and markdown blockquotes (`>`) are ignored.
 - Comments on plain issues (not pull requests) and comments from bots (`user.type == "Bot"` or login ending in `[bot]`) are ignored.
-- Callers are authorized against live `OWNERS` on `default_branch` (`main` by default). Any `approver` or `reviewer` listed in any `OWNERS` file qualifies. The example caller workflows also filter `issue_comment` events to `OWNER`, `MEMBER` (which requires public organization membership), and `COLLABORATOR` associations before allocating a runner.
+- Callers are authorized against live `OWNERS` on `default_branch` (`main` by default). Any `approver` or `reviewer` listed in any `OWNERS` file qualifies. The example caller workflows also filter `issue_comment` events to `OWNER`, `MEMBER`, and `COLLABORATOR` associations before allocating a runner.
 
 ## `/retest`
 

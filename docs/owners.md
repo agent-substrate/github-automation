@@ -38,7 +38,7 @@ options:
 - Pull-request evaluations load `OWNERS` from the live tip of `refs/heads/<base_ref>`, not from the pull request head or stale `pr.base.sha`.
 - Reviews are sorted by `submitted_at` (tie-broken by numeric review ID). Only `APPROVED`, `CHANGES_REQUESTED`, and `DISMISSED` affect a reviewer's latest decision; comment-only reviews are ignored.
 - Each reviewer's latest decision must be `APPROVED`. A later `CHANGES_REQUESTED` or `DISMISSED` from the same reviewer withdraws their approval, and there is no cross-approver `CHANGES_REQUESTED` veto.
-- `OWNERS` evaluation itself does not require organization membership or a specific repository `author_association`, so any listed non-bot GitHub account matches. To limit workflow spam on public repositories, the example `owners-review-trigger.yaml` fast-path filter restricts submitted reviews to `OWNER`, `MEMBER` (which requires public organization membership), and `COLLABORATOR`. Review dismissals always trigger immediately, and scheduled sweeps still reconcile reviews from private organization members and external `OWNERS` approvers.
+- Organization membership and repository `author_association` are not required. Any listed non-bot GitHub account matches.
 - Bot reviews (`user.type == "Bot"` or login ending in `[bot]`) are ignored.
 - Authors are not implicitly approved. Self-approval blocks `review.user.id == pr.user.id` only, matching Kubernetes Prow `/lgtm` and default GitHub `CODEOWNERS`.
 - `review.commit_id` must match `pr.head.sha`.

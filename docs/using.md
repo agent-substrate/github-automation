@@ -16,7 +16,7 @@ For exact parsing rules and edge cases, see [pr-gate](pr-gate.md), [owners](owne
 
 ## Reviewing And Running Commands (Reviewers)
 
-Anyone listed under `reviewers` or `approvers` in any `OWNERS` file on the repository's default branch (usually `main`) with public organization membership or direct collaborator access can use slash commands in pull request comments. Put each command alone on its own line (case-insensitive), outside fenced code blocks, HTML comments, and blockquotes (`>`). Lines with trailing text are ignored.
+Anyone listed under `reviewers` or `approvers` in any `OWNERS` file on the repository's default branch (usually `main`) who is an organization member or repository collaborator can use slash commands in pull request comments. Put each command alone on its own line (case-insensitive), outside fenced code blocks, HTML comments, and blockquotes (`>`). Lines with trailing text are ignored.
 
 | Command | Effect | Notes |
 |---|---|---|
