@@ -93,7 +93,11 @@ Because `issue_comment` events omit the PR head SHA and GitHub emits no server-s
 
 ### 6. Single `owners` Check Context Across Multiple Base Branches
 
-GitHub attaches Check Runs to commit SHAs rather than `(PR, base_ref)` pairs. When multiple open PRs on managed base branches share one `head_sha`, `owners-check` groups approval per base branch and requires every matched base branch to be approved and unheld. On repositories without a merge queue, a collaborator who can create branches could reuse a passing `owners` check across bases. On merge-queue repositories, an external user can open an unapproved fork PR against another managed branch sharing an approved PR's `head_sha` to keep the shared `owners` check in `queued` until that spam PR is closed.
+GitHub attaches Check Runs to `(commit_sha, check_name)` instead of `(PR, base_ref)`, so a single commit SHA can only hold one `"owners"` Check Run status across the entire repository. On repositories managing multiple branches (`main` plus `release-*`), this creates two edge cases:
+
+- Approval reuse without a merge queue: if commit `C` receives a passing `"owners"` check on one branch (for example `release-1.1`, where `OWNERS` may differ), another PR carrying the exact same commit `C` targeting `main` immediately inherits that green check in GitHub's ruleset until `owners-check` overwrites it. Requiring a `SQUASH` merge queue closes this completely, because `merge_group` builds a fresh commit on `main` and runs `owners-check` specifically against `main`'s live `OWNERS`. On repositories without a merge queue, restrict `branches` in `repos.json` to a single branch (`main`).
+- Cross-branch spam griefing on multi-branch merge-queue repositories: to prevent cross-branch approval reuse, `owners-check` evaluates all open managed-base PRs sharing `head_sha` and requires every matched base branch to have an approved, unheld PR. On a multi-branch repo, an external user can push an approved `main` PR's commit `C` to their own fork and open an unapproved spam PR targeting `release-1.1`. `owners-check` sees `main` approved and `release-1.1` unapproved on `C`, flips the shared `"owners"` check back to `queued`, and delays enqueueing the `main` PR until the spam PR is closed or the legitimate PR pushes a new commit SHA. This does not affect single-branch (`main`-only) repos, because `groupByBase` only requires one approved, unheld PR per base branch.
+- Mitigations: closing the spam PR (and blocking repeat abusers at the org level) or amending the legitimate PR to a new commit SHA unblocks immediately. If cross-branch griefing ever becomes an issue on multi-branch repos, we can move to per-branch check names (`owners/main`, `owners/release-1.1`) paired with per-branch `require-owners-<branch>` rulesets in [`agent-substrate/github-admin`](https://github.com/agent-substrate/github-admin), using the same pattern already used for per-branch `merge-queue-release-X.Y` rulesets.
 
 ### 7. GitHub 60-Day Scheduled Workflow Auto-Disable
 
@@ -101,4 +105,11 @@ On public repositories, GitHub automatically disables `on: schedule` workflows (
 
 ### 8. Single-Maintainer Edits On Another Author's PR
 
-Self-approval checks `review.user.id == pr.user.id` only (matching Kubernetes Prow `/lgtm` and default GitHub `CODEOWNERS`). If a maintainer pushes commits directly onto another user's PR branch (or a `dependabot[bot]` PR), that maintainer can still approve the PR.
+Self-approval checks `review.user.id == pr.user.id` only (matching Kubernetes Prow `/lgtm` and default GitHub `CODEOWNERS`). If a maintainer pushes commits directly onto another user's PR branch (or onto a `dependabot[bot]` PR), that maintainer can still approve the PR.
+
+We accept this intentionally for two reasons:
+
+- Blocking based on commit authors is not a real security boundary against a malicious maintainer. Git author and committer headers are unverified metadata unless signed, and even with commit signing a maintainer who wants to bypass a commit-author check can still apply GitHub suggestions, collaborate with a second account or colleague, or have a bot commit the change.
+- Checking commit authors breaks normal, productive maintainer collaboration (pushing a quick rebase, conflict resolution, lint fix, or typo fix onto a contributor's PR or a `dependabot[bot]` PR and approving it without forcing an extra review round-trip).
+
+Self-approval blocking is a guardrail against accidental unilateral merges and basic two-person accountability. Defending against a hostile repository maintainer is outside its scope.
