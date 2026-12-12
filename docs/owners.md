@@ -48,10 +48,11 @@ options:
 ## Check Run Lifecycle
 
 - Pull-request runs start in `queued` status with title `"Evaluating OWNERS"` and patch in place. Approved runs finish as `completed`/`success`. Unapproved or held runs remain `queued` (with a refreshed `started_at`) so GitHub rolls them up as `PENDING` instead of `FAILURE` on the pull request list.
-- Evaluation errors and `merge_group` rejections finish as `completed`/`failure`. `merge_group` runs start in `in_progress`.
+- Evaluation errors after a target SHA is confirmed, and `merge_group` rejections on confirmed queue entries, finish as `completed`/`failure`. `merge_group` runs start in `in_progress`. Pre-confirmation lookup errors return non-zero without publishing a Check Run so an error on an unverified SHA cannot overwrite an unrelated Check Run.
+- Unqueued `merge_group_head` values (neither in `repository.mergeQueue(branch).entries` nor a direct single-segment ref under `refs/heads/gh-readonly-queue/<base>/`) and unmanaged base branches are skipped without publishing a Check Run.
 - When multiple open pull requests on managed base branches share one `head_sha`, all of them are evaluated together and approval is grouped per base branch. Each matched base branch needs at least one approved, unheld pull request and no held pull request on that SHA.
-- On `synchronize`, the CLI also re-evaluates `event.before` so open sibling pull requests still pointing at the previous commit are refreshed.
-- Sweep mode (`--sweep`) requires `--owners-app-id > 0` unless `--dry-run` is true. It skips publishing while an active evaluation (`in_progress`, `pending`, `waiting`, `requested`, or `queued` titled `"Evaluating OWNERS"`) has a non-zero `started_at` less than 10 minutes old, skips when the latest check run's `started_at` or `completed_at` is newer than the evaluation start (anchored before listing open pull requests when `--since=0s`), and skips unchanged `status`, `conclusion`, `title`, and `summary`.
+- On `synchronize`, the CLI also re-evaluates `event.before` when invoked directly with a `pull_request` event payload; `nudge.yaml` instead sends a separate `reconcile` dispatch for `event.before`.
+- Sweep mode (`--sweep`) requires `--owners-app-id > 0` unless `--dry-run` is true and rejects negative `--since`. It skips publishing while an active evaluation (`in_progress`, `pending`, `waiting`, `requested`, or `queued` titled `"Evaluating OWNERS"`) has a non-zero `started_at` less than 10 minutes old, skips when the latest check run's `started_at` or `completed_at` is newer than the evaluation start (anchored before listing open pull requests when `--since=0s`), and skips unchanged `status`, `conclusion`, `title`, and `summary`.
 
 ## Merge Group Verification
 

@@ -14,7 +14,7 @@ Comment handlers read the webhook JSON payload directly from `GITHUB_EVENT_PATH`
 Handled by `retest` using `GITHUB_TOKEN` (no extra secrets) on open pull requests.
 
 - Selects the latest `pull_request` workflow run per workflow path (falling back to workflow name) matching the pull request's head SHA, head branch, head repository, and PR number (when populated on the run payload).
-- Skips the current workflow run and excluded workflows. Defaults are `owners-check.yaml`, `owners-review-trigger.yaml`, `pr-gate.yaml`, `retest.yaml`, and `merge-queue.yaml` (matched by filename, filename without `.yaml`/`.yml`, or workflow name), configurable via `exclude_workflows` or `--exclude-workflows`.
+- Skips the current workflow run and excluded workflows. Defaults are `automation-nudge.yaml`, `owners-review-trigger.yaml`, `pr-gate.yaml`, and `retest.yaml` (matched by filename, filename without `.yaml`/`.yml`, or workflow name), configurable via `exclude_workflows` or `--exclude-workflows`.
 - For completed latest runs, requests `rerun-failed-jobs` on `failure` and `timed_out`, and requests a full workflow `rerun` on `cancelled`.
 
 ## `/ok-to-test`
@@ -28,6 +28,6 @@ Handled by `retest` using `GITHUB_TOKEN` (no extra secrets) on open pull request
 
 Handled by `merge-queue` using `substrate-merge-bot` to re-enqueue an approved pull request evicted from the merge queue (for example after a CI timeout or flake) when branch checks are already green.
 
-- Requires an `issue_comment` event with `action == "created"`. Non-`created` actions are ignored, and `issue_comment` events cannot run with `--dequeue`.
+- In `automation-runner`, `merge-queue` is called with `--pr` and `--comment-id` instead of an event payload. It fetches the comment live, verifies `issue_url` is an HTTPS URL matching `/repos/<owner>/<repo>/issues/<pr>` with no query or fragment, and checks author type, body, and live default-branch `OWNERS` membership. When invoked directly with an `issue_comment` event payload, only `action == "created"` is accepted. Neither mode may be combined with `--dequeue`.
 - Runs the same [merge-queue](merge-queue.md) checks as automatic triggers, so it cannot bypass `owners`, live `OWNERS` approval, `DO NOT MERGE`, or draft checks.
 - Reconciles only the commented pull request while still checking open sibling pull requests sharing its head SHA and base branch for `DO NOT MERGE` or fetch failures.
