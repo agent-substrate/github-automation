@@ -23,12 +23,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -159,35 +161,25 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func isRetryableResponse(code int, hdr http.Header) bool {
-	if code == http.StatusTooManyRequests || code >= http.StatusInternalServerError {
-		return true
+func parseRetryAfter(retryAfter string) (time.Duration, bool) {
+	v := strings.TrimSpace(retryAfter)
+	if v == "" {
+		return 0, false
 	}
-	return code == http.StatusForbidden && strings.TrimSpace(hdr.Get("Retry-After")) != ""
+	if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
+		return time.Duration(secs) * time.Second, true
+	}
+	if when, err := http.ParseTime(v); err == nil {
+		d := time.Until(when)
+		if d < 0 {
+			return 0, true
+		}
+		return d, true
+	}
+	return 0, false
 }
 
-func isRetryableTransportError(ctx context.Context, err error) bool {
-	if ctx.Err() != nil {
-		return false
-	}
-	return !errors.Is(err, context.Canceled) &&
-		!errors.Is(err, context.DeadlineExceeded) &&
-		!errors.Is(err, errCrossOriginRedirect)
-}
-
-func (c *Client) computeRetryDelay(retryAfter string, attempt int) time.Duration {
-	if v := strings.TrimSpace(retryAfter); v != "" {
-		if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
-			return min(time.Duration(secs)*time.Second, maxRetryDelay)
-		}
-		if when, err := http.ParseTime(v); err == nil {
-			d := time.Until(when)
-			if d < 0 {
-				return 0
-			}
-			return min(d, maxRetryDelay)
-		}
-	}
+func (c *Client) backoffDelay(attempt int) time.Duration {
 	base := c.retryBaseDelay
 	if base <= 0 {
 		return 0
@@ -199,16 +191,59 @@ func (c *Client) computeRetryDelay(retryAfter string, attempt int) time.Duration
 	return d
 }
 
+// retryDelayForResponse returns the delay to wait before retrying an HTTP response.
+// Rate-limit responses (429/403) retry only when Retry-After is present and within maxRetryDelay,
+// so secondary rate-limit windows are never hammered early.
+func (c *Client) retryDelayForResponse(code int, hdr http.Header, attempt int) (time.Duration, bool) {
+	if code == http.StatusTooManyRequests || code == http.StatusForbidden {
+		d, ok := parseRetryAfter(hdr.Get("Retry-After"))
+		if !ok || d > maxRetryDelay {
+			return 0, false
+		}
+		return d, true
+	}
+	if code >= http.StatusInternalServerError {
+		if d, ok := parseRetryAfter(hdr.Get("Retry-After")); ok {
+			if d > maxRetryDelay {
+				return 0, false
+			}
+			return d, true
+		}
+		return c.backoffDelay(attempt), true
+	}
+	return 0, false
+}
+
+func isRetryableTransportError(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	return !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, errCrossOriginRedirect)
+}
+
 // APIError represents a non-2xx HTTP response from GitHub
 type APIError struct {
 	StatusCode int
 	Method     string
 	URL        string
 	Message    string
+	RetryAfter string
 }
 
 func (e *APIError) Error() string {
 	return fmt.Sprintf("github api %s %s returned %d: %s", e.Method, e.URL, e.StatusCode, e.Message)
+}
+
+// GraphQLError represents one or more GraphQL errors returned by GitHub
+type GraphQLError struct {
+	Types    []string
+	Messages []string
+}
+
+func (e *GraphQLError) Error() string {
+	return fmt.Sprintf("github graphql error: %s", strings.Join(e.Messages, "; "))
 }
 
 // IsNotFound reports whether err is a GitHub 404 response
@@ -220,6 +255,51 @@ func (c *Client) IsNotFound(err error) bool {
 func IsNotFound(err error) bool {
 	var apiErr *APIError
 	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
+}
+
+// IsTransientError reports whether err looks like a temporary transport, 5xx, or rate-limit failure
+func IsTransientError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errCrossOriginRedirect) {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode >= http.StatusInternalServerError {
+			return true
+		}
+		if apiErr.StatusCode == http.StatusForbidden {
+			if strings.TrimSpace(apiErr.RetryAfter) != "" || strings.Contains(strings.ToLower(apiErr.Message), "rate limit") {
+				return true
+			}
+		}
+		return false
+	}
+	var gqlErr *GraphQLError
+	if errors.As(err, &gqlErr) {
+		for _, typ := range gqlErr.Types {
+			if strings.EqualFold(typ, "RATE_LIMITED") || strings.EqualFold(typ, "SERVICE_UNAVAILABLE") || strings.EqualFold(typ, "INTERNAL") {
+				return true
+			}
+		}
+		for _, msg := range gqlErr.Messages {
+			if strings.Contains(strings.ToLower(msg), "rate limit") {
+				return true
+			}
+		}
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ETIMEDOUT) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return dnsErr.Temporary() || dnsErr.Timeout()
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func (c *Client) newRequest(ctx context.Context, method, rawURL string, body io.Reader, accept string) (*http.Request, error) {
@@ -274,7 +354,7 @@ func (c *Client) doWithRetry(ctx context.Context, method, rawURL string, reqBody
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			if retryable && attempt+1 < attempts && isRetryableTransportError(ctx, err) {
-				delay := c.computeRetryDelay("", attempt)
+				delay := c.backoffDelay(attempt)
 				if sleepErr := c.sleepFn(ctx, delay); sleepErr != nil {
 					return nil, nil, sleepErr
 				}
@@ -293,12 +373,13 @@ func (c *Client) doWithRetry(ctx context.Context, method, rawURL string, reqBody
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			return data, resp.Header, nil
 		}
-		if retryable && attempt+1 < attempts && isRetryableResponse(resp.StatusCode, resp.Header) {
-			delay := c.computeRetryDelay(resp.Header.Get("Retry-After"), attempt)
-			if err := c.sleepFn(ctx, delay); err != nil {
-				return nil, nil, err
+		if retryable && attempt+1 < attempts {
+			if delay, ok := c.retryDelayForResponse(resp.StatusCode, resp.Header, attempt); ok {
+				if err := c.sleepFn(ctx, delay); err != nil {
+					return nil, nil, err
+				}
+				continue
 			}
-			continue
 		}
 		msg := strings.TrimSpace(string(data))
 		var ghErr struct {
@@ -312,6 +393,7 @@ func (c *Client) doWithRetry(ctx context.Context, method, rawURL string, reqBody
 			Method:     method,
 			URL:        rawURL,
 			Message:    msg,
+			RetryAfter: strings.TrimSpace(resp.Header.Get("Retry-After")),
 		}
 	}
 	return nil, nil, fmt.Errorf("request %s %s exhausted retries", method, rawURL)
@@ -395,6 +477,7 @@ func (c *Client) graphql(ctx context.Context, query string, variables map[string
 	var resp struct {
 		Data   json.RawMessage `json:"data"`
 		Errors []struct {
+			Type    string `json:"type"`
 			Message string `json:"message"`
 		} `json:"errors"`
 	}
@@ -402,11 +485,15 @@ func (c *Client) graphql(ctx context.Context, query string, variables map[string
 		return err
 	}
 	if len(resp.Errors) > 0 {
+		types := make([]string, 0, len(resp.Errors))
 		msgs := make([]string, 0, len(resp.Errors))
 		for _, e := range resp.Errors {
+			if e.Type != "" {
+				types = append(types, e.Type)
+			}
 			msgs = append(msgs, e.Message)
 		}
-		return fmt.Errorf("github graphql error: %s", strings.Join(msgs, "; "))
+		return &GraphQLError{Types: types, Messages: msgs}
 	}
 	trimmed := bytes.TrimSpace(resp.Data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -466,6 +553,7 @@ type PullRequest struct {
 	Body         string         `json:"body"`
 	Draft        bool           `json:"draft"`
 	Merged       bool           `json:"merged"`
+	CreatedAt    time.Time      `json:"created_at"`
 	AutoMerge    *AutoMerge     `json:"auto_merge,omitempty"`
 	User         User           `json:"user"`
 	Head         PullRequestRef `json:"head"`
@@ -614,6 +702,12 @@ type Comparison struct {
 	Commits      []Commit `json:"commits"`
 }
 
+// HeadRefForcePush represents a head_ref_force_pushed timeline event on a PR
+type HeadRefForcePush struct {
+	CreatedAt       time.Time
+	BeforeCommitOID string
+}
+
 // MergeQueueEntry represents an entry from GraphQL repository.mergeQueue.entries
 type MergeQueueEntry struct {
 	Position      int
@@ -628,11 +722,12 @@ type MergeQueueEntry struct {
 
 // OpenPullRequestSummary is a lightweight summary returned by GraphQL open PR sweeps
 type OpenPullRequestSummary struct {
-	Number      int
-	HeadRefOID  string
-	BaseRefName string
-	UpdatedAt   time.Time
-	IsDraft     bool
+	Number           int
+	HeadRefOID       string
+	BaseRefName      string
+	UpdatedAt        time.Time
+	IsDraft          bool
+	AutoMergeEnabled bool
 }
 
 // GetRepository fetches metadata for owner/repo
@@ -796,7 +891,7 @@ func (c *Client) GetPullRequest(ctx context.Context, owner, repo string, number 
 func (c *Client) ListOpenPullRequestsByHeadSHA(ctx context.Context, owner, repo, headSHA string) ([]int, error) {
 	const q = `query($owner: String!, $repo: String!, $cursor: String) {
 		repository(owner: $owner, name: $repo) {
-			pullRequests(states: OPEN, first: 100, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+			pullRequests(states: OPEN, first: 100, after: $cursor, orderBy: {field: CREATED_AT, direction: DESC}) {
 				pageInfo { hasNextPage endCursor }
 				nodes { number headRefOid }
 			}
@@ -928,6 +1023,106 @@ func (c *Client) LatestBaseRefChangedAt(ctx context.Context, owner, repo string,
 		return time.Time{}, fmt.Errorf("PR #%d invalid base_ref_changed createdAt %q: %w", number, node.CreatedAt, err)
 	}
 	return ts, nil
+}
+
+// ListHeadRefForcePushes returns all head_ref_force_pushed timeline events on a PR.
+// Fails closed on missing/null nodes, unexpected types, invalid timestamps, or pagination overflow.
+func (c *Client) ListHeadRefForcePushes(ctx context.Context, owner, repo string, number int) ([]HeadRefForcePush, error) {
+	const q = `query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT], first: 100, after: $cursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          __typename
+          ... on HeadRefForcePushedEvent {
+            createdAt
+            beforeCommit {
+              oid
+            }
+          }
+        }
+      }
+    }
+  }
+}`
+	type fpNode struct {
+		TypeName     string `json:"__typename"`
+		CreatedAt    string `json:"createdAt"`
+		BeforeCommit *struct {
+			OID string `json:"oid"`
+		} `json:"beforeCommit"`
+	}
+	var (
+		out    []HeadRefForcePush
+		cursor string
+	)
+	for page := 0; page < 20; page++ {
+		vars := map[string]any{"owner": owner, "repo": repo, "number": number}
+		if cursor != "" {
+			vars["cursor"] = cursor
+		}
+		var resp struct {
+			Repository *struct {
+				PullRequest *struct {
+					TimelineItems *struct {
+						PageInfo struct {
+							HasNextPage bool   `json:"hasNextPage"`
+							EndCursor   string `json:"endCursor"`
+						} `json:"pageInfo"`
+						Nodes []*fpNode `json:"nodes"`
+					} `json:"timelineItems"`
+				} `json:"pullRequest"`
+			} `json:"repository"`
+		}
+		if err := c.GraphQLQuery(ctx, q, vars, &resp); err != nil {
+			return nil, fmt.Errorf("failed to query force-push timeline items: %w", err)
+		}
+		if resp.Repository == nil {
+			return nil, fmt.Errorf("repository %s/%s not found", owner, repo)
+		}
+		if resp.Repository.PullRequest == nil {
+			return nil, fmt.Errorf("PR #%d not found", number)
+		}
+		items := resp.Repository.PullRequest.TimelineItems
+		if items == nil {
+			return nil, fmt.Errorf("PR #%d timelineItems missing; failing closed", number)
+		}
+		if items.Nodes == nil {
+			return nil, fmt.Errorf("PR #%d timelineItems nodes missing; failing closed", number)
+		}
+		for _, node := range items.Nodes {
+			if node == nil {
+				return nil, fmt.Errorf("PR #%d returned null head_ref_force_pushed node; failing closed", number)
+			}
+			if node.TypeName != "HeadRefForcePushedEvent" {
+				return nil, fmt.Errorf("PR #%d returned unexpected timeline node type %q; failing closed", number, node.TypeName)
+			}
+			if node.CreatedAt == "" {
+				return nil, fmt.Errorf("PR #%d head_ref_force_pushed timeline event is missing createdAt; failing closed", number)
+			}
+			ts, err := time.Parse(time.RFC3339, node.CreatedAt)
+			if err != nil {
+				return nil, fmt.Errorf("PR #%d invalid head_ref_force_pushed createdAt %q: %w", number, node.CreatedAt, err)
+			}
+			ev := HeadRefForcePush{CreatedAt: ts}
+			if node.BeforeCommit != nil {
+				ev.BeforeCommitOID = node.BeforeCommit.OID
+			}
+			out = append(out, ev)
+		}
+		if !items.PageInfo.HasNextPage {
+			return out, nil
+		}
+		if items.PageInfo.EndCursor == "" {
+			return nil, fmt.Errorf("PR #%d head_ref_force_pushed pagination missing endCursor; failing closed", number)
+		}
+		cursor = items.PageInfo.EndCursor
+	}
+	return nil, fmt.Errorf("PR #%d head_ref_force_pushed timeline exceeded 20 pages; failing closed", number)
 }
 
 // CreateCheckRun publishes a Check Run on req.HeadSHA, retrying transient 429/5xx responses
@@ -1088,7 +1283,7 @@ func (c *Client) ListOpenPullRequests(ctx context.Context, owner, repo string, u
 		repository(owner: $owner, name: $repo) {
 			pullRequests(states: OPEN, first: 100, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
 				pageInfo { hasNextPage endCursor }
-				nodes { number headRefOid baseRefName updatedAt isDraft }
+				nodes { number headRefOid baseRefName updatedAt isDraft autoMergeRequest { mergeMethod } }
 			}
 		}
 	}`
@@ -1105,11 +1300,14 @@ func (c *Client) ListOpenPullRequests(ctx context.Context, owner, repo string, u
 						EndCursor   string `json:"endCursor"`
 					} `json:"pageInfo"`
 					Nodes []struct {
-						Number      int       `json:"number"`
-						HeadRefOID  string    `json:"headRefOid"`
-						BaseRefName string    `json:"baseRefName"`
-						UpdatedAt   time.Time `json:"updatedAt"`
-						IsDraft     bool      `json:"isDraft"`
+						Number           int       `json:"number"`
+						HeadRefOID       string    `json:"headRefOid"`
+						BaseRefName      string    `json:"baseRefName"`
+						UpdatedAt        time.Time `json:"updatedAt"`
+						IsDraft          bool      `json:"isDraft"`
+						AutoMergeRequest *struct {
+							MergeMethod string `json:"mergeMethod"`
+						} `json:"autoMergeRequest"`
 					} `json:"nodes"`
 				} `json:"pullRequests"`
 			} `json:"repository"`
@@ -1125,11 +1323,12 @@ func (c *Client) ListOpenPullRequests(ctx context.Context, owner, repo string, u
 				return out, nil
 			}
 			out = append(out, OpenPullRequestSummary{
-				Number:      n.Number,
-				HeadRefOID:  n.HeadRefOID,
-				BaseRefName: n.BaseRefName,
-				UpdatedAt:   n.UpdatedAt,
-				IsDraft:     n.IsDraft,
+				Number:           n.Number,
+				HeadRefOID:       n.HeadRefOID,
+				BaseRefName:      n.BaseRefName,
+				UpdatedAt:        n.UpdatedAt,
+				IsDraft:          n.IsDraft,
+				AutoMergeEnabled: n.AutoMergeRequest != nil,
 			})
 		}
 		if !resp.Repository.PullRequests.PageInfo.HasNextPage {

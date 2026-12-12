@@ -85,7 +85,7 @@ jobs:
           dispatched=0
           dispatch() {
             local mode="$1" head_sha="$2" pr="$3" comment_id="$4" base_ref="$5" mg_head="$6"
-            local payload resp run_url expected_prefix suffix
+            local payload resp run_url expected_prefix suffix attempt ok
             payload="$(jq -n \
               --arg mode "${mode}" \
               --arg repo "${REPO}" \
@@ -95,7 +95,21 @@ jobs:
               --arg base_ref "${base_ref}" \
               --arg mg_head "${mg_head}" \
               '{ref: "main", return_run_details: true, inputs: {mode: $mode, repo: $repo, head_sha: $head_sha, pr: $pr, comment_id: $comment_id, base_ref: $base_ref, merge_group_head: $mg_head}}')"
-            resp="$(gh api --method POST "repos/${OWNER}/${RUNNER_REPO}/actions/workflows/reconcile.yaml/dispatches" --input - <<<"${payload}")"
+            resp=""
+            ok=0
+            for attempt in 1 2 3; do
+              if resp="$(gh api --method POST "repos/${OWNER}/${RUNNER_REPO}/actions/workflows/reconcile.yaml/dispatches" --input - <<<"${payload}")"; then
+                ok=1
+                break
+              fi
+              if [[ "${attempt}" -lt 3 ]]; then
+                sleep "$((attempt * 2))"
+              fi
+            done
+            if [[ "${ok}" -ne 1 ]]; then
+              >&2 printf 'failed to dispatch reconcile (%s) after 3 attempts\n' "${mode}"
+              exit 1
+            fi
             run_url="$(jq -r 'if type == "object" and (.html_url | type) == "string" then .html_url else empty end' <<<"${resp}" 2>/dev/null || true)"
             expected_prefix="https://github.com/${OWNER}/${RUNNER_REPO}/actions/runs/"
             suffix="${run_url#"${expected_prefix}"}"

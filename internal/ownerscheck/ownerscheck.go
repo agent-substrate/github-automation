@@ -234,8 +234,16 @@ func runInternal(ctx context.Context, client Client, opts Options, skipUnchanged
 			return nil, err
 		}
 		if !opts.DryRun && targetSHA != "" {
+			// In sweep mode, avoid overwriting an existing check with fail-closed failure on transient API errors.
+			if skipUnchanged && gh.IsTransientError(err) {
+				return nil, err
+			}
 			failTitle := "OWNERS check failed closed"
-			failSummary := formatSummaryWithFooter(fmt.Sprintf("Failed to evaluate OWNERS: %v\n", err), docsGuideFooter)
+			errText := err.Error()
+			if len(errText) > 4096 {
+				errText = truncateUTF8(errText, 4096) + "..."
+			}
+			failSummary := formatSummaryWithFooter(fmt.Sprintf("Failed to evaluate OWNERS: %s\n", formatInlineCode(errText)), docsGuideFooter)
 			if skipUnchanged && shouldSkipSweepPublish(ctx, client, opts, targetSHA, "completed", "failure", failTitle, failSummary, evalStartedAt, now()) {
 				return nil, err
 			}
@@ -352,7 +360,38 @@ func matchesOrSupersedesLatest(runs []gh.CheckRun, checkName string, filterAppID
 	return latest.Status == status &&
 		latest.Conclusion == conclusion &&
 		latest.Output.Title == title &&
-		latest.Output.Summary == summary
+		stripSummaryBaseSHA(latest.Output.Summary) == stripSummaryBaseSHA(summary)
+}
+
+// stripSummaryBaseSHA removes the base commit SHA from PR section headings so
+// moving base branches do not trigger redundant Check Run writes during sweeps
+// when status, title, approvals, and uncovered paths are unchanged.
+func stripSummaryBaseSHA(s string) string {
+	lines := strings.Split(s, "\n")
+	changed := false
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "### PR #") || !strings.HasSuffix(line, ")") {
+			continue
+		}
+		headIdx := strings.LastIndex(line, ", head `")
+		if headIdx < 0 || line[headIdx-1] != '`' {
+			continue
+		}
+		atIdx := strings.LastIndex(line[:headIdx], " @ `")
+		if atIdx < 0 || atIdx+4 >= headIdx-1 {
+			continue
+		}
+		sha := line[atIdx+4 : headIdx-1]
+		if strings.ContainsAny(sha, "` \t") {
+			continue
+		}
+		lines[i] = line[:atIdx] + line[headIdx:]
+		changed = true
+	}
+	if !changed {
+		return s
+	}
+	return strings.Join(lines, "\n")
 }
 
 // SplitBranchPatterns splits a comma-separated branch pattern list while preserving empty elements for validation.
@@ -474,6 +513,7 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 		}
 		candidatesBySHA[key] = append(candidatesBySHA[key], p.Number)
 	}
+	cachedClient := newSweepCacheClient(client)
 	var (
 		results []*Result
 		errs    []error
@@ -482,16 +522,13 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 		perOpts := opts
 		perOpts.PRNumber = 0
 		perOpts.HeadSHA = headSHA
-		var (
-			candidates    []int
-			evalStartedAt time.Time
-		)
+		var candidates []int
 		if since == 0 {
-			// full sweep reuses the open-PR snapshot from listStartedAt, so anchor freshness there
+			// full sweep reuses the open-PR snapshot from listStartedAt
 			candidates = candidatesBySHA[strings.ToLower(headSHA)]
-			evalStartedAt = listStartedAt
 		}
-		res, err := runInternal(ctx, client, perOpts, true, candidates, evalStartedAt)
+		// anchor freshness at listStartedAt for all sweeps because sweepCacheClient caches base branch heads
+		res, err := runInternal(ctx, cachedClient, perOpts, true, candidates, listStartedAt)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("head SHA %s: %w", headSHA, err))
 			continue
@@ -499,6 +536,79 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 		results = append(results, res)
 	}
 	return results, errors.Join(errs...)
+}
+
+type cachedTree struct {
+	entries   []gh.TreeEntry
+	truncated bool
+}
+
+// sweepCacheClient memoizes base-branch head SHAs and immutable git tree/file reads
+// across one RunSweep invocation so large repos do not refetch OWNERS trees per PR.
+type sweepCacheClient struct {
+	Client
+	branchSHAs map[string]string
+	trees      map[string]cachedTree
+	nonRec     map[string]cachedTree
+	files      map[string][]byte
+}
+
+func newSweepCacheClient(base Client) *sweepCacheClient {
+	return &sweepCacheClient{
+		Client:     base,
+		branchSHAs: make(map[string]string),
+		trees:      make(map[string]cachedTree),
+		nonRec:     make(map[string]cachedTree),
+		files:      make(map[string][]byte),
+	}
+}
+
+func (c *sweepCacheClient) GetBranchHeadSHA(ctx context.Context, owner, repo, branch string) (string, error) {
+	key := owner + "/" + repo + ":" + branch
+	if sha, ok := c.branchSHAs[key]; ok {
+		return sha, nil
+	}
+	sha, err := c.Client.GetBranchHeadSHA(ctx, owner, repo, branch)
+	if err == nil && sha != "" {
+		c.branchSHAs[key] = sha
+	}
+	return sha, err
+}
+
+func (c *sweepCacheClient) ListTree(ctx context.Context, owner, repo, sha string) ([]gh.TreeEntry, bool, error) {
+	key := owner + "/" + repo + ":" + sha
+	if t, ok := c.trees[key]; ok {
+		return t.entries, t.truncated, nil
+	}
+	entries, truncated, err := c.Client.ListTree(ctx, owner, repo, sha)
+	if err == nil {
+		c.trees[key] = cachedTree{entries: entries, truncated: truncated}
+	}
+	return entries, truncated, err
+}
+
+func (c *sweepCacheClient) ListTreeNonRecursive(ctx context.Context, owner, repo, treeSHA string) ([]gh.TreeEntry, bool, error) {
+	key := owner + "/" + repo + ":" + treeSHA
+	if t, ok := c.nonRec[key]; ok {
+		return t.entries, t.truncated, nil
+	}
+	entries, truncated, err := c.Client.ListTreeNonRecursive(ctx, owner, repo, treeSHA)
+	if err == nil {
+		c.nonRec[key] = cachedTree{entries: entries, truncated: truncated}
+	}
+	return entries, truncated, err
+}
+
+func (c *sweepCacheClient) GetFileRaw(ctx context.Context, owner, repo, ref, filePath string) ([]byte, error) {
+	key := owner + "/" + repo + ":" + ref + ":" + filePath
+	if data, ok := c.files[key]; ok {
+		return slices.Clone(data), nil
+	}
+	data, err := c.Client.GetFileRaw(ctx, owner, repo, ref, filePath)
+	if err == nil {
+		c.files[key] = slices.Clone(data)
+	}
+	return data, err
 }
 
 func runFromPR(ctx context.Context, client Client, opts Options, markInProgress func(string) error) (*Result, []*gh.PullRequest, error) {
@@ -1100,9 +1210,9 @@ func buildResult(targetSHA, holdLabel string, decisions []PRDecision, groupByBas
 		if i > 0 {
 			b.WriteString("\n---\n\n")
 		}
-		fmt.Fprintf(&b, "### PR #%d (`%s` @ `%s`, head `%s`)\n\n", d.PRNumber, d.BaseRef, shortSHA(d.BaseSHA), shortSHA(d.HeadSHA))
+		fmt.Fprintf(&b, "### PR #%d (%s @ `%s`, head `%s`)\n\n", d.PRNumber, formatInlineCode(d.BaseRef), shortSHA(d.BaseSHA), shortSHA(d.HeadSHA))
 		if d.Held {
-			fmt.Fprintf(&b, "- Status: **held** (`%s` label present)\n", holdLabel)
+			fmt.Fprintf(&b, "- Status: **held** (%s label present)\n", formatInlineCode(holdLabel))
 		} else if d.Approved {
 			fmt.Fprintf(&b, "- Status: **approved** (%d paths covered)\n", d.PathsChecked)
 		} else {
@@ -1126,7 +1236,7 @@ func buildResult(targetSHA, holdLabel string, decisions []PRDecision, groupByBas
 				limit = 30
 			}
 			for _, u := range d.Uncovered[:limit] {
-				fmt.Fprintf(&b, "- `%s`: requires one of %s\n", u.Path, formatHandles(u.Approvers))
+				fmt.Fprintf(&b, "- %s: requires one of %s\n", formatInlineCode(u.Path), formatHandles(u.Approvers))
 			}
 			if len(d.Uncovered) > limit {
 				fmt.Fprintf(&b, "- ... and %d more uncovered paths\n", len(d.Uncovered)-limit)
@@ -1208,7 +1318,16 @@ func truncateSummary(s string) string {
 	if len(s) <= maxCheckSummaryBytes {
 		return s
 	}
-	limit := maxCheckSummaryBytes - len(summaryTruncSuffix)
+	return truncateUTF8(s, maxCheckSummaryBytes-len(summaryTruncSuffix)) + summaryTruncSuffix
+}
+
+func truncateUTF8(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	if len(s) <= limit {
+		return s
+	}
 	cut := 0
 	for i := range s {
 		if i > limit {
@@ -1216,7 +1335,7 @@ func truncateSummary(s string) string {
 		}
 		cut = i
 	}
-	return s[:cut] + summaryTruncSuffix
+	return s[:cut]
 }
 
 func formatHandles(handles []string) string {
@@ -1228,6 +1347,44 @@ func formatHandles(handles []string) string {
 		out[i] = "`" + h + "`"
 	}
 	return strings.Join(out, ", ")
+}
+
+// formatInlineCode renders s as a single-line CommonMark code span safe against backtick,
+// newline, and bidi/control character injection.
+func formatInlineCode(s string) string {
+	var clean strings.Builder
+	clean.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\n':
+			clean.WriteString(`\n`)
+		case r == '\r':
+			clean.WriteString(`\r`)
+		case r == '\t':
+			clean.WriteString(`\t`)
+		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
+			fmt.Fprintf(&clean, `\u%04x`, r)
+		default:
+			clean.WriteRune(r)
+		}
+	}
+	sanitized := clean.String()
+	maxTicks, curTicks := 0, 0
+	for _, r := range sanitized {
+		if r == '`' {
+			curTicks++
+			if curTicks > maxTicks {
+				maxTicks = curTicks
+			}
+		} else {
+			curTicks = 0
+		}
+	}
+	fence := strings.Repeat("`", maxTicks+1)
+	if len(sanitized) > 0 && (sanitized[0] == '`' || sanitized[len(sanitized)-1] == '`' || (sanitized[0] == ' ' && sanitized[len(sanitized)-1] == ' ')) {
+		return fence + " " + sanitized + " " + fence
+	}
+	return fence + sanitized + fence
 }
 
 func shortSHA(sha string) string {

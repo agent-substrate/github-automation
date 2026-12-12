@@ -91,7 +91,7 @@ func TestRecordedEventReplay(t *testing.T) {
 			_, _ = w.Write([]byte(`{"id":3,"name":"new-name","owner":{"login":"agent-substrate"}}`))
 		case r.URL.Path == "/repos/agent-substrate/substrate/pulls/42":
 			_, _ = w.Write([]byte(`{
-				"number":42,"node_id":"PR_42","state":"open","body":"Fixes #100\n","commits":1,"changed_files":1,
+				"number":42,"node_id":"PR_42","state":"open","created_at":"2026-12-09T02:55:00Z","body":"Fixes #100\n","commits":1,"changed_files":1,
 				"user":{"id":10,"login":"contrib","type":"User"},
 				"base":{"ref":"main","sha":"stale000"},
 				"head":{"ref":"fix","sha":"forksha42","repo":{"full_name":"contrib/substrate"}}
@@ -135,7 +135,7 @@ func TestRecordedEventReplay(t *testing.T) {
 		case r.URL.Path == "/repos/agent-substrate/substrate/actions/runs":
 			_, _ = w.Write([]byte(`{"workflow_runs":[
 				{"id":701,"name":"pr-workflow","path":".github/workflows/pr-workflow.yaml","event":"pull_request","head_branch":"fix","head_repository":{"full_name":"contrib/substrate"},"created_at":"2026-12-09T03:00:00Z","status":"completed","conclusion":"timed_out"},
-				{"id":702,"name":"owners-review-trigger","path":".github/workflows/owners-review-trigger.yaml","event":"pull_request_review","created_at":"2026-12-09T03:00:00Z","status":"action_required"}
+				{"id":702,"name":"owners-review-trigger","path":".github/workflows/owners-review-trigger.yaml","event":"pull_request_review","head_branch":"fix","head_repository":{"full_name":"contrib/substrate"},"created_at":"2026-12-09T03:00:00Z","status":"action_required"}
 			]}`))
 		case r.URL.Path == "/repos/agent-substrate/substrate/actions/runs/701/rerun-failed-jobs" && r.Method == http.MethodPost:
 			gotReranRun = true
@@ -162,6 +162,8 @@ func TestRecordedEventReplay(t *testing.T) {
 	t.Setenv("GITHUB_GRAPHQL_URL", srv.URL+"/graphql")
 	t.Setenv("GITHUB_TOKEN", "test-token")
 	t.Setenv("GITHUB_REPOSITORY", "agent-substrate/substrate")
+	t.Setenv("GITHUB_EVENT_PATH", "")
+	t.Setenv("GITHUB_EVENT_NAME", "")
 
 	writeEvent := func(name, payload string) string {
 		p := filepath.Join(t.TempDir(), name)
@@ -266,6 +268,15 @@ func TestRecordedEventReplay(t *testing.T) {
 		}
 		if !gotApprovedRun || !gotReranRun {
 			t.Errorf("expected approve=%v rerun=%v to both be true", gotApprovedRun, gotReranRun)
+		}
+
+		edited := writeEvent("comment-edited.json", `{"action":"edited","issue":{"number":42,"pull_request":{"url":"x"}},"comment":{"body":"/ok-to-test","created_at":"2026-12-09T03:05:00Z","user":{"id":20,"login":"netowner","type":"User"}}}`)
+		out.Reset()
+		if err := run(context.Background(), []string{"retest", "--event-path=" + edited}, &out, &errBuf); err != nil {
+			t.Fatalf("retest edited issue_comment failed: %v", err)
+		}
+		if !strings.Contains(out.String(), `Ignoring issue_comment action "edited"`) {
+			t.Errorf("expected edited issue_comment ignored, got %q", out.String())
 		}
 	})
 
@@ -388,6 +399,10 @@ func TestRecordedEventReplay(t *testing.T) {
 		}
 		if err := run(context.Background(), []string{"retest", "--pr=42", "--comment-created-at=not-a-time"}, &out, &errBuf); err == nil {
 			t.Fatal("expected invalid --comment-created-at to fail")
+		}
+		prOpenedEv := writeEvent("pr_opened.json", `{"action":"opened","pull_request":{"number":42}}`)
+		if err := run(context.Background(), []string{"retest", "--event-path=" + prOpenedEv, "--pr=42", "--comment-created-at=not-a-time"}, &out, &errBuf); err == nil {
+			t.Fatal("expected invalid --comment-created-at to fail even when GITHUB_EVENT_PATH holds a pull_request event")
 		}
 		if err := run(context.Background(), []string{"owners-check", "--pr=42", "--branches=release-1.0", "--owners-app-id=888", "--dry-run=true"}, &out, &errBuf); err != nil {
 			t.Fatalf("owners-check --branches --owners-app-id failed: %v", err)

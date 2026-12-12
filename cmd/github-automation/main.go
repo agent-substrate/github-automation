@@ -261,6 +261,12 @@ func runRetest(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err != nil {
 		return err
 	}
+	if ev.Comment != nil || ev.Issue != nil || strings.EqualFold(os.Getenv("GITHUB_EVENT_NAME"), "issue_comment") {
+		if ev.Action != "" && ev.Action != "created" {
+			fmt.Fprintf(stdout, "Ignoring issue_comment action %q.\n", ev.Action)
+			return nil
+		}
+	}
 	var authorType string
 	if *prNum == 0 && ev.Issue != nil {
 		trimmed := strings.TrimSpace(string(ev.Issue.PullRequest))

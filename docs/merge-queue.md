@@ -12,9 +12,12 @@
   - If live `OWNERS` evaluation reports an error, `merge-queue` records the error and skips without enqueuing or dequeuing.
   - If live evaluation reports held or unapproved, `merge-queue` dequeues immediately.
   - If live evaluation passes, `merge-queue` returns `noop` and waits for `completed`/`success`.
-- When `owners` is not `completed`/`success` (including resting `queued` runs):
+- When `owners` is resting `queued` (unapproved or held):
   - If live evaluation fails, is held, or is unapproved, `merge-queue` dequeues.
   - If the pull request passes live evaluation (for example when a sibling sharing the head SHA keeps `owners` queued), `merge-queue` returns `noop` without enqueuing or dequeuing.
+- When `owners` is missing or failed closed (`completed`/`failure` or another non-`success` state):
+  - If live evaluation hits a transient API or transport error, `merge-queue` records the error and skips without dequeuing.
+  - Otherwise, if live evaluation fails, is held, or is unapproved, `merge-queue` dequeues; if it passes, `merge-queue` returns `noop`.
 - When `owners` is `completed`/`success`:
   - If live evaluation fails, `merge-queue` records an error and skips.
   - If live evaluation reports held or unapproved, `merge-queue` dequeues.
