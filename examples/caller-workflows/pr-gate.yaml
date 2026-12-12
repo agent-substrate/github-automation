@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Copy into <consuming-repo>/.github/workflows/pr-gate.yaml and replace <PINNED_SHA>
-# with either a 40-character commit SHA or a floating version tag such as v1.
+# Copy into <consuming-repo>/.github/workflows/pr-gate.yaml. Pin to v1 (or a
+# 40-character commit SHA if a repo needs to lag behind the floating tag).
 # Pair the refs/tags/v* tag ruleset in github-automation with a branch ruleset
 # blocking creation of refs/heads/v* (GitHub disallows refs/tags/ on reusable
 # workflow uses:, while actions/checkout resolves v* via refs/tags/).
@@ -40,7 +40,7 @@ jobs:
     if: >-
       github.actor != 'substrate-owners-bot[bot]' &&
       github.actor != 'substrate-merge-bot[bot]'
-    uses: agent-substrate/github-automation/.github/workflows/pr-gate.yaml@<PINNED_SHA>
+    uses: agent-substrate/github-automation/.github/workflows/pr-gate.yaml@v1
     with:
-      automation_ref: <PINNED_SHA>
+      automation_ref: v1
       dry_run: true

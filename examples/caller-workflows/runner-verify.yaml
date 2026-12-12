@@ -1,0 +1,199 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Copy to .github/workflows/verify.yaml in automation-runner and require the verify check on main.
+name: verify
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate workflow YAML and caller pins
+        id: pins
+        env:
+          # Additional orgs such as agent-substrate-plugins reuse agent-substrate/github-automation.
+          # Override only for a sandbox or fork org hosting its own releases.
+          EXPECTED_AUTOMATION_REPO: agent-substrate/github-automation
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "${GITHUB_OUTPUT}"
+          import os, pathlib, re, subprocess, sys, yaml
+
+          class UniqueKeyLoader(yaml.SafeLoader):
+              pass
+
+          def construct_unique_mapping(loader, node, deep=False):
+              mapping = {}
+              for key_node, value_node in node.value:
+                  key = loader.construct_object(key_node, deep=deep)
+                  if key in mapping:
+                      raise yaml.constructor.ConstructorError(
+                          "while constructing a mapping",
+                          node.start_mark,
+                          f"found duplicate key {key!r}",
+                          key_node.start_mark,
+                      )
+                  mapping[key] = loader.construct_object(value_node, deep=deep)
+              return mapping
+
+          UniqueKeyLoader.add_constructor(
+              yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+              construct_unique_mapping,
+          )
+
+          def load_strict(path):
+              return yaml.load(path.read_text(), Loader=UniqueKeyLoader)
+
+          wf_dir = pathlib.Path(".github/workflows")
+          entries = {p.name for p in wf_dir.iterdir()}
+          expected_files = {"reconcile.yaml", "sweep.yaml", "verify.yaml"}
+          if entries != expected_files:
+              sys.exit(f"unexpected files in .github/workflows: {sorted(entries)} (expected {sorted(expected_files)})")
+          for name in sorted(expected_files):
+              load_strict(wf_dir / name)
+
+          expected_repo = os.environ["EXPECTED_AUTOMATION_REPO"]
+          repo_re = re.compile(r"\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
+          sha_re = re.compile(r"\A[0-9a-f]{40}\Z")
+          tag_re = re.compile(r"\Av[0-9]+\.[0-9]+\.[0-9]+\Z")
+          sha256_re = re.compile(r"\A[0-9a-f]{64}\Z")
+          app_id_re = re.compile(r"\A[1-9][0-9]*\Z")
+          want_if = "github.ref == 'refs/heads/main' && github.run_attempt == 1"
+
+          expected = {
+              "reconcile.yaml": ".github/workflows/runner-reconcile.yaml",
+              "sweep.yaml": ".github/workflows/runner-sweep.yaml",
+          }
+          seen = None
+          for name, rel_wf in expected.items():
+              doc = load_strict(wf_dir / name)
+              if doc.get("permissions") != {}:
+                  sys.exit(f"{name}: top-level permissions must be {{}}")
+              jobs = doc.get("jobs", {})
+              if len(jobs) != 1:
+                  sys.exit(f"{name}: expected exactly one job")
+              jname, job = next(iter(jobs.items()))
+              cond = str(job.get("if", "")).strip()
+              expr_open = "$" + "{{"
+              if cond.startswith(expr_open) and cond.endswith("}}"):
+                  cond = cond[3:-2].strip()
+              cond = " ".join(cond.split())
+              if cond != want_if:
+                  sys.exit(f"{name}:{jname}: if {cond!r} must equal {want_if!r}")
+              uses = str(job.get("uses", ""))
+              if "@" not in uses:
+                  sys.exit(f"{name}:{jname}: uses must be pinned to a 40-char SHA")
+              target, ref = uses.rsplit("@", 1)
+              with_map = job.get("with", {})
+              auto_repo = str(with_map.get("automation_repo", ""))
+              binary_tag = str(with_map.get("binary_tag", ""))
+              binary_sha256 = str(with_map.get("binary_sha256", ""))
+              owners_app_id = str(with_map.get("owners_app_id", ""))
+              if not repo_re.match(auto_repo) or auto_repo != expected_repo or "/../" in f"/{auto_repo}/" or "/./" in f"/{auto_repo}/":
+                  sys.exit(f"{name}:{jname}: automation_repo {auto_repo!r} must equal {expected_repo!r}")
+              if target != f"{auto_repo}/{rel_wf}":
+                  sys.exit(f"{name}:{jname}: uses target {target!r} does not match {auto_repo}/{rel_wf}")
+              if not sha_re.match(ref):
+                  sys.exit(f"{name}:{jname}: uses ref {ref!r} must be a 40-char lowercase SHA")
+              if not tag_re.match(binary_tag):
+                  sys.exit(f"{name}:{jname}: invalid binary_tag {binary_tag!r}")
+              if not sha256_re.match(binary_sha256):
+                  sys.exit(f"{name}:{jname}: invalid binary_sha256 {binary_sha256!r}")
+              if not app_id_re.match(owners_app_id):
+                  sys.exit(f"{name}:{jname}: invalid owners_app_id {owners_app_id!r}")
+              cur = (auto_repo, ref, binary_tag, binary_sha256, owners_app_id)
+              if seen is None:
+                  seen = cur
+              elif seen != cur:
+                  sys.exit(f"{name}:{jname}: pins {cur} do not match reconcile.yaml pins {seen}")
+
+          auto_repo, ref, binary_tag, binary_sha256, _ = seen
+          ls_out = subprocess.check_output(
+              [
+                  "git",
+                  "ls-remote",
+                  "--",
+                  f"https://github.com/{auto_repo}.git",
+                  f"refs/tags/{binary_tag}",
+                  f"refs/tags/{binary_tag}^{{}}",
+              ],
+              text=True,
+          )
+          refs = {}
+          for line in ls_out.splitlines():
+              oid, rname = line.split("\t", 1)
+              refs[rname] = oid
+          tag_commit = refs.get(f"refs/tags/{binary_tag}^{{}}", refs.get(f"refs/tags/{binary_tag}", ""))
+          if tag_commit != ref:
+              sys.exit(f"refs/tags/{binary_tag} resolves to {tag_commit!r}, expected {ref!r}")
+
+          print(f"automation_repo={auto_repo}")
+          print(f"automation_ref={ref}")
+          print(f"binary_tag={binary_tag}")
+          print(f"binary_sha256={binary_sha256}")
+          PY
+      - name: Verify published release asset SHA-256
+        env:
+          AUTOMATION_REPO: ${{ steps.pins.outputs.automation_repo }}
+          BINARY_TAG: ${{ steps.pins.outputs.binary_tag }}
+          BINARY_SHA256: ${{ steps.pins.outputs.binary_sha256 }}
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d "${RUNNER_TEMP}/ga-rel.XXXXXX")"
+          asset="${dir}/github-automation"
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 -fsSL --retry 3 --retry-connrefused \
+            -o "${asset}" \
+            "https://github.com/${AUTOMATION_REPO}/releases/download/${BINARY_TAG}/github-automation-linux-amd64"
+          test -f "${asset}" -a ! -L "${asset}"
+          printf '%s  %s\n' "${BINARY_SHA256}" "${asset}" | sha256sum -c -
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.pins.outputs.automation_repo }}
+          ref: ${{ steps.pins.outputs.automation_ref }}
+          persist-credentials: false
+          path: automation
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: automation/go.mod
+          cache: false
+      - name: Rebuild binary and verify SHA-256 and repos.json
+        env:
+          BINARY_SHA256: ${{ steps.pins.outputs.binary_sha256 }}
+          SELF_REPO: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          bin="${RUNNER_TEMP}/github-automation"
+          (
+            cd automation
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local \
+              go build -mod=readonly -trimpath -buildvcs=false \
+              -o "${bin}" ./cmd/github-automation
+          )
+          printf '%s  %s\n' "${BINARY_SHA256}" "${bin}" | sha256sum -c -
+          chmod 0500 "${bin}"
+          exec "${bin}" runner-config validate --file=repos.json --self-repo="${SELF_REPO}"

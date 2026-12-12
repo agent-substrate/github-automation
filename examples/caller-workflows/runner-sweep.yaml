@@ -1,0 +1,43 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Copy to .github/workflows/sweep.yaml on the default branch of automation-runner.
+# Pin uses to the same 40-character commit SHA, binary_tag, binary_sha256, and owners_app_id as reconcile.yaml.
+name: sweep
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+    - cron: '17 7 * * *'
+  workflow_dispatch:
+    inputs:
+      since:
+        type: choice
+        default: 45m
+        options:
+          - 45m
+          - 0s
+
+permissions: {}
+
+jobs:
+  sweep:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    uses: agent-substrate/github-automation/.github/workflows/runner-sweep.yaml@0000000000000000000000000000000000000000 # v0.1.0
+    with:
+      automation_repo: agent-substrate/github-automation
+      binary_tag: v0.1.0
+      binary_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+      owners_app_id: "REPLACE_WITH_OWNERS_BOT_APP_ID"
+      since: ${{ github.event_name == 'workflow_dispatch' && inputs.since || (github.event.schedule == '17 7 * * *' && '0s' || '45m') }}
+    secrets: inherit

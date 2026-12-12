@@ -64,7 +64,8 @@ jobs:
           AUTOMATION_REPO: ${{ inputs.automation_repo }}
           AUTOMATION_REF: ${{ inputs.automation_ref }}
         run: |
-          if [[ ! "${AUTOMATION_REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+          set -euo pipefail
+          if [[ ! "${AUTOMATION_REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [[ "/${AUTOMATION_REPO}/" == */./* ]] || [[ "/${AUTOMATION_REPO}/" == */../* ]]; then
             echo "invalid automation_repo: expected owner/repo" >&2
             exit 1
           fi
@@ -86,6 +87,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - name: Build github-automation
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -trimpath -buildvcs=false \
+            -o "${RUNNER_TEMP}/github-automation" ./cmd/github-automation
       - name: Run pr-gate
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -95,7 +101,7 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
           POST_COMMENT: ${{ inputs.comment }}
         run: >-
-          go run ./cmd/github-automation pr-gate
+          "${RUNNER_TEMP}/github-automation" pr-gate
           --default-branch="${DEFAULT_BRANCH}"
           --required-label="${REQUIRED_LABEL}"
           --exempt-labels="${EXEMPT_LABELS}"

@@ -1,0 +1,325 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Reusable workflow executed inside an organization's locked-down automation-runner
+# repository on workflow_dispatch nudges. All dispatch inputs are treated as
+# untrusted hints and validated against repos.json on refs/heads/main.
+name: runner-reconcile
+on:
+  workflow_call:
+    inputs:
+      automation_repo:
+        description: repository hosting github-automation release assets
+        type: string
+        default: agent-substrate/github-automation
+      binary_tag:
+        description: semver release tag (vX.Y.Z) hosting github-automation-linux-amd64
+        type: string
+        required: true
+      binary_sha256:
+        description: expected 64-character lowercase SHA-256 digest of github-automation-linux-amd64
+        type: string
+        required: true
+      owners_app_id:
+        description: numeric GitHub App ID of the organization's owners-bot
+        type: string
+        required: true
+      mode:
+        description: reconcile, merge-queue, merge-group, or sweep
+        type: string
+        required: true
+      repo:
+        description: bare repository name inside this organization
+        type: string
+        required: true
+      head_sha:
+        description: pull request head SHA (40 lowercase hex)
+        type: string
+        default: ""
+      pr:
+        description: pull request number
+        type: string
+        default: ""
+      comment_id:
+        description: issue comment ID to fetch live for /enqueue authorization
+        type: string
+        default: ""
+      base_ref:
+        description: merge_group target branch ref
+        type: string
+        default: ""
+      merge_group_head:
+        description: merge_group head SHA (40 lowercase hex)
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  resolve:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      automation_repo: ${{ steps.bin.outputs.automation_repo }}
+      binary_tag: ${{ steps.bin.outputs.binary_tag }}
+      binary_sha256: ${{ steps.bin.outputs.binary_sha256 }}
+      owners_app_id: ${{ steps.bin.outputs.owners_app_id }}
+      mode: ${{ steps.validate.outputs.mode }}
+      repo: ${{ steps.validate.outputs.repo }}
+      head_sha: ${{ steps.validate.outputs.head_sha }}
+      pr: ${{ steps.validate.outputs.pr }}
+      comment_id: ${{ steps.validate.outputs.comment_id }}
+      base_ref: ${{ steps.validate.outputs.base_ref }}
+      merge_group_head: ${{ steps.validate.outputs.merge_group_head }}
+      branches: ${{ steps.validate.outputs.branches }}
+      default_branch: ${{ steps.validate.outputs.default_branch }}
+      auto_merge: ${{ steps.validate.outputs.auto_merge }}
+      merge_method: ${{ steps.validate.outputs.merge_method }}
+      run_owners: ${{ steps.validate.outputs.run_owners }}
+      run_merge_queue: ${{ steps.validate.outputs.run_merge_queue }}
+      concurrency_key: ${{ steps.validate.outputs.concurrency_key }}
+    steps:
+      - name: Download and verify github-automation
+        id: bin
+        env:
+          AUTOMATION_REPO: ${{ inputs.automation_repo }}
+          BINARY_TAG: ${{ inputs.binary_tag }}
+          BINARY_SHA256: ${{ inputs.binary_sha256 }}
+          OWNERS_APP_ID: ${{ inputs.owners_app_id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${AUTOMATION_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || [[ "/${AUTOMATION_REPO}/" == */./* ]] || [[ "/${AUTOMATION_REPO}/" == */../* ]]; then
+            >&2 echo "invalid automation_repo"
+            exit 1
+          fi
+          if [[ ! "${BINARY_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            >&2 echo "invalid binary_tag"
+            exit 1
+          fi
+          if [[ ! "${BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            >&2 echo "invalid binary_sha256"
+            exit 1
+          fi
+          if [[ ! "${OWNERS_APP_ID}" =~ ^[1-9][0-9]*$ ]]; then
+            >&2 echo "invalid owners_app_id"
+            exit 1
+          fi
+          dir="$(mktemp -d "${RUNNER_TEMP}/ga-bin.XXXXXX")"
+          bin="${dir}/github-automation"
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 -fsSL --retry 3 --retry-connrefused \
+            -o "${bin}" \
+            "https://github.com/${AUTOMATION_REPO}/releases/download/${BINARY_TAG}/github-automation-linux-amd64"
+          test -f "${bin}" -a ! -L "${bin}"
+          printf '%s  %s\n' "${BINARY_SHA256}" "${bin}" | sha256sum -c - >/dev/null
+          chmod 0500 "${bin}"
+          {
+            printf 'path=%s\n' "${bin}"
+            printf 'automation_repo=%s\n' "${AUTOMATION_REPO}"
+            printf 'binary_tag=%s\n' "${BINARY_TAG}"
+            printf 'binary_sha256=%s\n' "${BINARY_SHA256}"
+            printf 'owners_app_id=%s\n' "${OWNERS_APP_ID}"
+          } >> "${GITHUB_OUTPUT}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Validate dispatch inputs against repos.json
+        id: validate
+        env:
+          BIN: ${{ steps.bin.outputs.path }}
+          SELF_REPO: ${{ github.event.repository.name }}
+          MODE: ${{ inputs.mode }}
+          REPO: ${{ inputs.repo }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          PR: ${{ inputs.pr }}
+          COMMENT_ID: ${{ inputs.comment_id }}
+          BASE_REF: ${{ inputs.base_ref }}
+          MG_HEAD: ${{ inputs.merge_group_head }}
+        run: |
+          set -euo pipefail
+          exec "${BIN}" runner-config resolve \
+            --file=repos.json \
+            "--self-repo=${SELF_REPO}" \
+            "--mode=${MODE}" \
+            "--repo=${REPO}" \
+            "--head-sha=${HEAD_SHA}" \
+            "--pr=${PR}" \
+            "--comment-id=${COMMENT_ID}" \
+            "--base-ref=${BASE_REF}" \
+            "--merge-group-head=${MG_HEAD}" \
+            "--github-output=${GITHUB_OUTPUT}"
+
+  owners-check:
+    needs: resolve
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && needs.resolve.result == 'success' && needs.resolve.outputs.run_owners == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: owners-${{ needs.resolve.outputs.concurrency_key }}
+      cancel-in-progress: false
+    environment:
+      name: owners-bot
+      deployment: false
+    steps:
+      - name: Download and verify github-automation
+        id: bin
+        env:
+          AUTOMATION_REPO: ${{ needs.resolve.outputs.automation_repo }}
+          BINARY_TAG: ${{ needs.resolve.outputs.binary_tag }}
+          BINARY_SHA256: ${{ needs.resolve.outputs.binary_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            >&2 echo "invalid binary_sha256"
+            exit 1
+          fi
+          dir="$(mktemp -d "${RUNNER_TEMP}/ga-bin.XXXXXX")"
+          bin="${dir}/github-automation"
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 -fsSL --retry 3 --retry-connrefused \
+            -o "${bin}" \
+            "https://github.com/${AUTOMATION_REPO}/releases/download/${BINARY_TAG}/github-automation-linux-amd64"
+          test -f "${bin}" -a ! -L "${bin}"
+          printf '%s  %s\n' "${BINARY_SHA256}" "${bin}" | sha256sum -c - >/dev/null
+          chmod 0500 "${bin}"
+          printf 'path=%s\n' "${bin}" >> "${GITHUB_OUTPUT}"
+      - name: Mint single-repo owners-bot token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.OWNERS_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.OWNERS_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ needs.resolve.outputs.repo }}
+          permission-checks: write
+          permission-contents: read
+          permission-merge-queues: read
+          permission-pull-requests: read
+      - name: Run owners-check
+        env:
+          BIN: ${{ steps.bin.outputs.path }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          TARGET_REPO: ${{ github.repository_owner }}/${{ needs.resolve.outputs.repo }}
+          MODE: ${{ needs.resolve.outputs.mode }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          BASE_REF: ${{ needs.resolve.outputs.base_ref }}
+          MG_HEAD: ${{ needs.resolve.outputs.merge_group_head }}
+          BRANCHES: ${{ needs.resolve.outputs.branches }}
+          OWNERS_APP_ID: ${{ needs.resolve.outputs.owners_app_id }}
+        run: |
+          set -euo pipefail
+          common=(
+            --event-path=
+            "--repo=${TARGET_REPO}"
+            "--branches=${BRANCHES}"
+            "--hold-label=DO NOT MERGE"
+            "--check-name=owners"
+            "--owners-app-id=${OWNERS_APP_ID}"
+          )
+          case "${MODE}" in
+            reconcile)
+              exec "${BIN}" owners-check "${common[@]}" "--head-sha=${HEAD_SHA}"
+              ;;
+            merge-group)
+              exec "${BIN}" owners-check "${common[@]}" "--base-ref=${BASE_REF}" "--merge-group-head=${MG_HEAD}"
+              ;;
+            sweep)
+              exec "${BIN}" owners-check "${common[@]}" --sweep --since=0s
+              ;;
+            *)
+              >&2 echo "unsupported mode"
+              exit 1
+              ;;
+          esac
+
+  merge-queue:
+    needs: [resolve, owners-check]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.run_attempt == 1 && needs.resolve.result == 'success' && needs.resolve.outputs.run_merge_queue == 'true' && needs.owners-check.result != 'cancelled' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: mq-${{ needs.resolve.outputs.concurrency_key }}
+      cancel-in-progress: false
+    environment:
+      name: merge-bot
+      deployment: false
+    steps:
+      - name: Download and verify github-automation
+        id: bin
+        env:
+          AUTOMATION_REPO: ${{ needs.resolve.outputs.automation_repo }}
+          BINARY_TAG: ${{ needs.resolve.outputs.binary_tag }}
+          BINARY_SHA256: ${{ needs.resolve.outputs.binary_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            >&2 echo "invalid binary_sha256"
+            exit 1
+          fi
+          dir="$(mktemp -d "${RUNNER_TEMP}/ga-bin.XXXXXX")"
+          bin="${dir}/github-automation"
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 -fsSL --retry 3 --retry-connrefused \
+            -o "${bin}" \
+            "https://github.com/${AUTOMATION_REPO}/releases/download/${BINARY_TAG}/github-automation-linux-amd64"
+          test -f "${bin}" -a ! -L "${bin}"
+          printf '%s  %s\n' "${BINARY_SHA256}" "${bin}" | sha256sum -c - >/dev/null
+          chmod 0500 "${bin}"
+          printf 'path=%s\n' "${bin}" >> "${GITHUB_OUTPUT}"
+      - name: Mint single-repo merge-bot token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.MERGE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ needs.resolve.outputs.repo }}
+          permission-checks: read
+          permission-contents: write
+          permission-issues: write
+          permission-merge-queues: write
+          permission-pull-requests: write
+      - name: Run merge-queue
+        env:
+          BIN: ${{ steps.bin.outputs.path }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          TARGET_REPO: ${{ github.repository_owner }}/${{ needs.resolve.outputs.repo }}
+          MODE: ${{ needs.resolve.outputs.mode }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          PR: ${{ needs.resolve.outputs.pr }}
+          COMMENT_ID: ${{ needs.resolve.outputs.comment_id }}
+          BRANCHES: ${{ needs.resolve.outputs.branches }}
+          DEFAULT_BRANCH: ${{ needs.resolve.outputs.default_branch }}
+          OWNERS_APP_ID: ${{ needs.resolve.outputs.owners_app_id }}
+          AUTO_MERGE: ${{ needs.resolve.outputs.auto_merge }}
+          MERGE_METHOD: ${{ needs.resolve.outputs.merge_method }}
+        run: |
+          set -euo pipefail
+          args=(
+            --event-path=
+            "--repo=${TARGET_REPO}"
+            "--branches=${BRANCHES}"
+            "--default-branch=${DEFAULT_BRANCH}"
+            "--hold-label=DO NOT MERGE"
+            "--check-name=owners"
+            "--owners-app-id=${OWNERS_APP_ID}"
+            "--auto-merge=${AUTO_MERGE}"
+            "--merge-method=${MERGE_METHOD}"
+          )
+          if [[ "${MODE}" == "sweep" ]]; then
+            exec "${BIN}" merge-queue "${args[@]}" --sweep-queued
+          fi
+          if [[ -n "${COMMENT_ID}" ]]; then
+            exec "${BIN}" merge-queue "${args[@]}" "--pr=${PR}" "--comment-id=${COMMENT_ID}"
+          fi
+          exec "${BIN}" merge-queue "${args[@]}" "--head-sha=${HEAD_SHA}"

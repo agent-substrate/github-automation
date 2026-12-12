@@ -1,0 +1,311 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Reusable workflow executed inside an organization's locked-down automation-runner
+# repository to periodically sweep active installed repositories not excluded in
+# repos.json and dequeue queued PRs whose OWNERS approval or hold state changed.
+name: runner-sweep
+on:
+  workflow_call:
+    inputs:
+      automation_repo:
+        description: repository hosting github-automation release assets
+        type: string
+        default: agent-substrate/github-automation
+      binary_tag:
+        description: semver release tag (vX.Y.Z) hosting github-automation-linux-amd64
+        type: string
+        required: true
+      binary_sha256:
+        description: expected 64-character lowercase SHA-256 digest of github-automation-linux-amd64
+        type: string
+        required: true
+      owners_app_id:
+        description: numeric GitHub App ID of the organization's owners-bot
+        type: string
+        required: true
+      since:
+        description: lookback duration for sweep (0s for full sweep, or positive s/m/h up to 24h)
+        type: string
+        default: 45m
+
+permissions: {}
+
+jobs:
+  list:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: owners-bot
+      deployment: false
+    outputs:
+      repos: ${{ steps.read.outputs.repos }}
+      since: ${{ steps.read.outputs.since }}
+      runner_sha: ${{ steps.read.outputs.runner_sha }}
+      automation_repo: ${{ steps.bin.outputs.automation_repo }}
+      binary_tag: ${{ steps.bin.outputs.binary_tag }}
+      binary_sha256: ${{ steps.bin.outputs.binary_sha256 }}
+      owners_app_id: ${{ steps.bin.outputs.owners_app_id }}
+    steps:
+      - name: Download and verify github-automation
+        id: bin
+        env:
+          AUTOMATION_REPO: ${{ inputs.automation_repo }}
+          BINARY_TAG: ${{ inputs.binary_tag }}
+          BINARY_SHA256: ${{ inputs.binary_sha256 }}
+          OWNERS_APP_ID: ${{ inputs.owners_app_id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${AUTOMATION_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || [[ "/${AUTOMATION_REPO}/" == */./* ]] || [[ "/${AUTOMATION_REPO}/" == */../* ]]; then
+            >&2 echo "invalid automation_repo"
+            exit 1
+          fi
+          if [[ ! "${BINARY_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            >&2 echo "invalid binary_tag"
+            exit 1
+          fi
+          if [[ ! "${BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            >&2 echo "invalid binary_sha256"
+            exit 1
+          fi
+          if [[ ! "${OWNERS_APP_ID}" =~ ^[1-9][0-9]*$ ]]; then
+            >&2 echo "invalid owners_app_id"
+            exit 1
+          fi
+          dir="$(mktemp -d "${RUNNER_TEMP}/ga-bin.XXXXXX")"
+          bin="${dir}/github-automation"
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 -fsSL --retry 3 --retry-connrefused \
+            -o "${bin}" \
+            "https://github.com/${AUTOMATION_REPO}/releases/download/${BINARY_TAG}/github-automation-linux-amd64"
+          test -f "${bin}" -a ! -L "${bin}"
+          printf '%s  %s\n' "${BINARY_SHA256}" "${bin}" | sha256sum -c - >/dev/null
+          chmod 0500 "${bin}"
+          {
+            printf 'path=%s\n' "${bin}"
+            printf 'automation_repo=%s\n' "${AUTOMATION_REPO}"
+            printf 'binary_tag=%s\n' "${BINARY_TAG}"
+            printf 'binary_sha256=%s\n' "${BINARY_SHA256}"
+            printf 'owners_app_id=%s\n' "${OWNERS_APP_ID}"
+          } >> "${GITHUB_OUTPUT}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Mint read-only installation metadata token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.OWNERS_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.OWNERS_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-metadata: read
+      - name: Validate inputs and list target repositories
+        id: read
+        env:
+          BIN: ${{ steps.bin.outputs.path }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          OWNER: ${{ github.repository_owner }}
+          SINCE: ${{ inputs.since }}
+          SELF_REPO: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          "${BIN}" runner-config list \
+            --file=repos.json \
+            "--self-repo=${SELF_REPO}" \
+            "--owner=${OWNER}" \
+            "--since=${SINCE}" \
+            "--github-output=${GITHUB_OUTPUT}"
+          printf 'runner_sha=%s\n' "$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+
+  sweep:
+    needs: list
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && needs.list.result == 'success' && needs.list.outputs.repos != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: owners-${{ matrix.repo }}-sweep
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: ${{ fromJson(needs.list.outputs.repos) }}
+    environment:
+      name: owners-bot
+      deployment: false
+    steps:
+      - name: Download and verify github-automation
+        id: bin
+        env:
+          AUTOMATION_REPO: ${{ needs.list.outputs.automation_repo }}
+          BINARY_TAG: ${{ needs.list.outputs.binary_tag }}
+          BINARY_SHA256: ${{ needs.list.outputs.binary_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            >&2 echo "invalid binary_sha256"
+            exit 1
+          fi
+          dir="$(mktemp -d "${RUNNER_TEMP}/ga-bin.XXXXXX")"
+          bin="${dir}/github-automation"
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 -fsSL --retry 3 --retry-connrefused \
+            -o "${bin}" \
+            "https://github.com/${AUTOMATION_REPO}/releases/download/${BINARY_TAG}/github-automation-linux-amd64"
+          test -f "${bin}" -a ! -L "${bin}"
+          printf '%s  %s\n' "${BINARY_SHA256}" "${bin}" | sha256sum -c - >/dev/null
+          chmod 0500 "${bin}"
+          printf 'path=%s\n' "${bin}" >> "${GITHUB_OUTPUT}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.list.outputs.runner_sha }}
+          persist-credentials: false
+          path: runner
+      - name: Resolve repository config
+        id: cfg
+        env:
+          BIN: ${{ steps.bin.outputs.path }}
+          SELF_REPO: ${{ github.event.repository.name }}
+          REPO: ${{ matrix.repo }}
+        run: |
+          set -euo pipefail
+          exec "${BIN}" runner-config resolve \
+            --file=runner/repos.json \
+            "--self-repo=${SELF_REPO}" \
+            --mode=sweep \
+            "--repo=${REPO}" \
+            "--github-output=${GITHUB_OUTPUT}"
+      - name: Mint single-repo owners-bot token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.OWNERS_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.OWNERS_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.cfg.outputs.repo }}
+          permission-checks: write
+          permission-contents: read
+          permission-merge-queues: read
+          permission-pull-requests: read
+      - name: Sweep open PRs
+        env:
+          BIN: ${{ steps.bin.outputs.path }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          TARGET_REPO: ${{ github.repository_owner }}/${{ steps.cfg.outputs.repo }}
+          BRANCHES: ${{ steps.cfg.outputs.branches }}
+          OWNERS_APP_ID: ${{ needs.list.outputs.owners_app_id }}
+          SINCE: ${{ needs.list.outputs.since }}
+        run: |
+          set -euo pipefail
+          exec "${BIN}" owners-check \
+            --event-path= \
+            "--repo=${TARGET_REPO}" \
+            "--branches=${BRANCHES}" \
+            "--hold-label=DO NOT MERGE" \
+            "--check-name=owners" \
+            "--owners-app-id=${OWNERS_APP_ID}" \
+            --sweep \
+            "--since=${SINCE}"
+
+  dequeue-queued:
+    needs: list
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && needs.list.result == 'success' && needs.list.outputs.repos != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: mq-${{ matrix.repo }}-sweep
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: ${{ fromJson(needs.list.outputs.repos) }}
+    environment:
+      name: merge-bot
+      deployment: false
+    steps:
+      - name: Download and verify github-automation
+        id: bin
+        env:
+          AUTOMATION_REPO: ${{ needs.list.outputs.automation_repo }}
+          BINARY_TAG: ${{ needs.list.outputs.binary_tag }}
+          BINARY_SHA256: ${{ needs.list.outputs.binary_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            >&2 echo "invalid binary_sha256"
+            exit 1
+          fi
+          dir="$(mktemp -d "${RUNNER_TEMP}/ga-bin.XXXXXX")"
+          bin="${dir}/github-automation"
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 -fsSL --retry 3 --retry-connrefused \
+            -o "${bin}" \
+            "https://github.com/${AUTOMATION_REPO}/releases/download/${BINARY_TAG}/github-automation-linux-amd64"
+          test -f "${bin}" -a ! -L "${bin}"
+          printf '%s  %s\n' "${BINARY_SHA256}" "${bin}" | sha256sum -c - >/dev/null
+          chmod 0500 "${bin}"
+          printf 'path=%s\n' "${bin}" >> "${GITHUB_OUTPUT}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.list.outputs.runner_sha }}
+          persist-credentials: false
+          path: runner
+      - name: Resolve repository config
+        id: cfg
+        env:
+          BIN: ${{ steps.bin.outputs.path }}
+          SELF_REPO: ${{ github.event.repository.name }}
+          REPO: ${{ matrix.repo }}
+        run: |
+          set -euo pipefail
+          exec "${BIN}" runner-config resolve \
+            --file=runner/repos.json \
+            "--self-repo=${SELF_REPO}" \
+            --mode=sweep \
+            "--repo=${REPO}" \
+            "--github-output=${GITHUB_OUTPUT}"
+      - name: Mint single-repo merge-bot token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.MERGE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.cfg.outputs.repo }}
+          permission-checks: read
+          permission-contents: write
+          permission-issues: write
+          permission-merge-queues: write
+          permission-pull-requests: write
+      - name: Dequeue ineligible queued PRs
+        env:
+          BIN: ${{ steps.bin.outputs.path }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          TARGET_REPO: ${{ github.repository_owner }}/${{ steps.cfg.outputs.repo }}
+          BRANCHES: ${{ steps.cfg.outputs.branches }}
+          DEFAULT_BRANCH: ${{ steps.cfg.outputs.default_branch }}
+          OWNERS_APP_ID: ${{ needs.list.outputs.owners_app_id }}
+          AUTO_MERGE: ${{ steps.cfg.outputs.auto_merge }}
+          MERGE_METHOD: ${{ steps.cfg.outputs.merge_method }}
+        run: |
+          set -euo pipefail
+          exec "${BIN}" merge-queue \
+            --event-path= \
+            "--repo=${TARGET_REPO}" \
+            "--branches=${BRANCHES}" \
+            "--default-branch=${DEFAULT_BRANCH}" \
+            "--hold-label=DO NOT MERGE" \
+            "--check-name=owners" \
+            "--owners-app-id=${OWNERS_APP_ID}" \
+            "--auto-merge=${AUTO_MERGE}" \
+            "--merge-method=${MERGE_METHOD}" \
+            --sweep-queued

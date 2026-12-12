@@ -33,11 +33,10 @@ const DefaultBranch = "main"
 
 // DefaultExcludedWorkflows lists automation workflows that /retest must never re-run
 var DefaultExcludedWorkflows = []string{
-	"owners-check.yaml",
+	"automation-nudge.yaml",
 	"owners-review-trigger.yaml",
 	"pr-gate.yaml",
 	"retest.yaml",
-	"merge-queue.yaml",
 }
 
 // Client is the subset of GitHub API calls used by retest and ok-to-test

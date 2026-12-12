@@ -138,7 +138,7 @@ func TestRunRetest(t *testing.T) {
 	runs := []gh.WorkflowRun{
 		{ID: 1, Name: "pr-workflow", Path: ".github/workflows/pr-workflow.yaml", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "completed", Conclusion: "failure"},
 		{ID: 2, Name: "pr-workflow", Path: ".github/workflows/pr-workflow.yaml", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "completed", Conclusion: "failure"},
-		{ID: 3, Name: "owners-check", Path: ".github/workflows/owners-check.yml", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "completed", Conclusion: "failure"},
+		{ID: 3, Name: "automation-nudge", Path: ".github/workflows/automation-nudge.yml", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "completed", Conclusion: "failure"},
 		{ID: 4, Name: "verify", Path: ".github/workflows/verify.yaml", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "completed", Conclusion: "success"},
 		{ID: 5, Name: "e2e", Path: ".github/workflows/e2e.yaml", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "completed", Conclusion: "timed_out"},
 		{ID: 6, Name: "broken-yaml", Path: ".github/workflows/broken.yaml", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "completed", Conclusion: "startup_failure"},
