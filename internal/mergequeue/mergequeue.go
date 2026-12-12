@@ -64,6 +64,7 @@ func HasEnqueueCommand(body string) bool {
 type Client interface {
 	ownerscheck.PRClient
 	ListOpenPullRequestsByHeadSHA(ctx context.Context, owner, repo, headSHA string) ([]int, error)
+	ListMatchingRefs(ctx context.Context, owner, repo, prefix string) ([]gh.GitRef, error)
 	ListCheckRunsForRef(ctx context.Context, owner, repo, ref, checkName string, appID int64) ([]gh.CheckRun, error)
 	ListMergeQueueEntries(ctx context.Context, owner, repo, branch string) ([]gh.MergeQueueEntry, error)
 	EnqueuePullRequest(ctx context.Context, pullRequestNodeID, expectedHeadOID string) error
@@ -89,6 +90,7 @@ type Options struct {
 	AutoMerge     bool   // use enablePullRequestAutoMerge / disablePullRequestAutoMerge
 	MergeMethod   string // SQUASH, MERGE, or REBASE (used with AutoMerge)
 	ForceDequeue  bool
+	SweepQueued   bool // inspect active merge-queue entries on managed branches and dequeue ineligible PRs without enqueuing
 	DryRun        bool
 	Comment       *CommentContext // when set, require a valid /enqueue command from a default-branch OWNERS member
 }
@@ -148,11 +150,42 @@ func Run(ctx context.Context, client Client, opts Options) ([]PRAction, error) {
 		}
 	}
 
+	if opts.SweepQueued && (opts.PRNumber > 0 || opts.HeadSHA != "" || opts.Comment != nil || opts.ForceDequeue) {
+		return nil, errors.New("sweep-queued cannot be combined with pr, head-sha, comment, or force-dequeue")
+	}
 	var (
-		prNums     []int
-		prefetched map[int]*gh.PullRequest
+		prNums          []int
+		prefetched      map[int]*gh.PullRequest
+		errs            []error
+		entriesByBranch = make(map[string]map[int]bool)
 	)
 	switch {
+	case opts.SweepQueued:
+		branches, err := queuedManagedBranches(ctx, client, opts.Owner, opts.Repo, opts.Branches)
+		if err != nil {
+			return nil, err
+		}
+		for _, branch := range branches {
+			entries, err := client.ListMergeQueueEntries(ctx, opts.Owner, opts.Repo, branch)
+			if err != nil {
+				if errors.Is(err, gh.ErrNoMergeQueue) {
+					entriesByBranch[branch] = map[int]bool{}
+					continue
+				}
+				errs = append(errs, fmt.Errorf("failed to list merge queue entries for branch %q: %w", branch, err))
+				continue
+			}
+			m := make(map[int]bool, len(entries))
+			for _, e := range entries {
+				if e.PRNumber > 0 {
+					m[e.PRNumber] = true
+					prNums = append(prNums, e.PRNumber)
+				}
+			}
+			entriesByBranch[branch] = m
+		}
+		slices.Sort(prNums)
+		prNums = slices.Compact(prNums)
 	case opts.PRNumber > 0:
 		if opts.ForceDequeue {
 			prNums = []int{opts.PRNumber}
@@ -188,7 +221,6 @@ func Run(ctx context.Context, client Client, opts Options) ([]PRAction, error) {
 	}
 
 	var (
-		errs               []error
 		fetched            = make(map[int]*gh.PullRequest, len(prNums))
 		heldByHeadBase     = make(map[string]bool)
 		incompleteSiblings bool
@@ -210,7 +242,6 @@ func Run(ctx context.Context, client Client, opts Options) ([]PRAction, error) {
 		}
 	}
 
-	entriesByBranch := make(map[string]map[int]bool)
 	isQueued := func(branch string, prNum int) (bool, error) {
 		m, ok := entriesByBranch[branch]
 		if !ok {
@@ -358,6 +389,10 @@ func Run(ctx context.Context, client Client, opts Options) ([]PRAction, error) {
 			actions = append(actions, PRAction{PRNumber: pr.Number, Action: "noop", Reason: "already in merge queue"})
 			continue
 		}
+		if opts.SweepQueued {
+			actions = append(actions, PRAction{PRNumber: pr.Number, Action: "noop", Reason: "not in merge queue"})
+			continue
+		}
 		if !opts.ForceDequeue {
 			if incompleteSiblings {
 				actions = append(actions, PRAction{PRNumber: pr.Number, Action: "noop", Reason: "skipped enqueue because fetching a sibling PR failed"})
@@ -482,6 +517,43 @@ func commentManualEnqueue(ctx context.Context, client Client, owner, repo string
 		return fmt.Errorf("failed to comment on workflow-permission 403 for PR #%d: %w", prNumber, err)
 	}
 	return nil
+}
+
+func queuedManagedBranches(ctx context.Context, client Client, owner, repo string, patterns []string) ([]string, error) {
+	seen := make(map[string]struct{})
+	for _, p := range patterns {
+		if p == "" || strings.HasPrefix(p, "!") || strings.ContainsAny(p, "*?[\\") {
+			continue
+		}
+		if ownerscheck.MatchBranch(p, patterns) {
+			seen[p] = struct{}{}
+		}
+	}
+	refs, err := client.ListMatchingRefs(ctx, owner, repo, ownerscheck.MergeQueueRefPrefix)
+	if err != nil {
+		return nil, err
+	}
+	wantPrefix := "refs/" + ownerscheck.MergeQueueRefPrefix
+	for _, ref := range refs {
+		rest, ok := strings.CutPrefix(ref.Ref, wantPrefix)
+		if !ok {
+			continue
+		}
+		idx := strings.LastIndex(rest, "/")
+		if idx <= 0 {
+			continue
+		}
+		branch := rest[:idx]
+		if ownerscheck.MatchBranch(branch, patterns) {
+			seen[branch] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for b := range seen {
+		out = append(out, b)
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 func isBotComment(u gh.User) bool {
