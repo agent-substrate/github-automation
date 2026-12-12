@@ -196,6 +196,13 @@ func TestClientHardening(t *testing.T) {
 				_, _ = w.Write([]byte(`{"object":{"sha":"oksha"}}`))
 			case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/check-runs":
 				createCalls++
+				var raw map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+					t.Errorf("failed to decode create payload: %v", err)
+				}
+				if raw["details_url"] != "https://github.com/o/runner/actions/runs/1" {
+					t.Errorf("CreateCheckRun should forward details_url, got %v", raw["details_url"])
+				}
 				if createCalls == 1 {
 					w.WriteHeader(http.StatusServiceUnavailable)
 					return
@@ -212,6 +219,9 @@ func TestClientHardening(t *testing.T) {
 				}
 				if raw["started_at"] != "2026-12-10T08:00:00Z" {
 					t.Errorf("UpdateCheckRun should forward started_at, got %v", raw["started_at"])
+				}
+				if raw["details_url"] != "https://github.com/o/runner/actions/runs/1" {
+					t.Errorf("UpdateCheckRun should forward details_url, got %v", raw["details_url"])
 				}
 				if updateCalls == 1 {
 					w.WriteHeader(http.StatusTooManyRequests)
@@ -236,11 +246,11 @@ func TestClientHardening(t *testing.T) {
 		if err != nil || sha != "oksha" || getCalls != 3 {
 			t.Fatalf("expected GET retry recovery, sha=%q calls=%d err=%v", sha, getCalls, err)
 		}
-		cr, err := c.CreateCheckRun(context.Background(), "o", "r", CheckRunRequest{Name: "owners", HeadSHA: "abc", Status: "in_progress"})
+		cr, err := c.CreateCheckRun(context.Background(), "o", "r", CheckRunRequest{Name: "owners", HeadSHA: "abc", DetailsURL: "https://github.com/o/runner/actions/runs/1", Status: "in_progress"})
 		if err != nil || cr.ID != 42 || createCalls != 2 {
 			t.Fatalf("expected CreateCheckRun retry recovery, cr=%+v calls=%d err=%v", cr, createCalls, err)
 		}
-		if _, err := c.UpdateCheckRun(context.Background(), "o", "r", 42, CheckRunRequest{Name: "owners", HeadSHA: "abc", Status: "queued", StartedAt: "2026-12-10T08:00:00Z"}); err != nil || updateCalls != 2 {
+		if _, err := c.UpdateCheckRun(context.Background(), "o", "r", 42, CheckRunRequest{Name: "owners", HeadSHA: "abc", DetailsURL: "https://github.com/o/runner/actions/runs/1", Status: "queued", StartedAt: "2026-12-10T08:00:00Z"}); err != nil || updateCalls != 2 {
 			t.Fatalf("expected UpdateCheckRun retry recovery, calls=%d err=%v", updateCalls, err)
 		}
 		wantSleeps := []time.Duration{time.Second, 20 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond}

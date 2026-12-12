@@ -336,6 +336,7 @@ func runOwnersCheck(ctx context.Context, args []string, stdout, stderr io.Writer
 	sweepSince := fs.Duration("since", 30*time.Minute, "lookback window for --sweep")
 	localOwnersDir := fs.String("local-owners-dir", "", "local directory with OWNERS files (allowed only with --dry-run=true)")
 	checkName := fs.String("check-name", ownerscheck.DefaultCheckName, "GitHub Check Run context name")
+	detailsURL := fs.String("details-url", "", "optional https URL attached to published Check Runs as details_url")
 	ownersAppID := fs.Int64("owners-app-id", 0, "GitHub App ID of substrate-owners-bot (required with --sweep unless --dry-run is true)")
 	holdLabel := fs.String("hold-label", ownerscheck.DefaultHoldLabel, "label that blocks OWNERS approval")
 	dryRun := fs.Bool("dry-run", false, "evaluate without publishing a Check Run")
@@ -367,6 +368,7 @@ func runOwnersCheck(ctx context.Context, args []string, stdout, stderr io.Writer
 		Owner:          owner,
 		Repo:           repo,
 		CheckName:      *checkName,
+		DetailsURL:     strings.TrimSpace(*detailsURL),
 		OwnersAppID:    *ownersAppID,
 		HoldLabel:      *holdLabel,
 		ManagedBases:   ownerscheck.SplitBranchPatterns(*branches),

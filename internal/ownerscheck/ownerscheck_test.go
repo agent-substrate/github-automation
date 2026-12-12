@@ -1211,3 +1211,71 @@ func TestBranchPatterns(t *testing.T) {
 		t.Fatal("expected RunSweep to reject invalid ManagedBases")
 	}
 }
+
+func TestDetailsURLAndDocsFooter(t *testing.T) {
+	const runURL = "https://github.com/o/automation-runner/actions/runs/42"
+	fc := baseFixture()
+	fc.prs[1] = &gh.PullRequest{
+		Number:       1,
+		State:        "open",
+		User:         gh.User{ID: 10},
+		Base:         gh.PullRequestRef{Ref: "main", SHA: "base1234567890"},
+		Head:         gh.PullRequestRef{SHA: "head1234567890"},
+		ChangedFiles: 1,
+		Commits:      1,
+	}
+	fc.openBySHA["head1234567890"] = []int{1}
+	fc.files[1] = []gh.PullRequestFile{{Filename: "pkg/net/dial.go"}}
+
+	res, err := Run(context.Background(), fc, Options{
+		Owner:      "o",
+		Repo:       "r",
+		HeadSHA:    "head1234567890",
+		DetailsURL: runURL,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(res.Summary, docsGuideURL) {
+		t.Fatalf("expected summary to link docs guide %q, got:\n%s", docsGuideURL, res.Summary)
+	}
+	if len(fc.created) != 1 || fc.created[0].DetailsURL != runURL {
+		t.Fatalf("expected created check run DetailsURL=%q, got %+v", runURL, fc.created)
+	}
+	if len(fc.updated) != 1 || fc.updated[0].DetailsURL != runURL {
+		t.Fatalf("expected updated check run DetailsURL=%q, got %+v", runURL, fc.updated)
+	}
+
+	// changing DetailsURL across sweep runs does not republish when status and summary match
+	fc.openPRs = []gh.OpenPullRequestSummary{{Number: 1, HeadRefOID: "head1234567890", BaseRefName: "main"}}
+	fc.checkRuns = map[string][]gh.CheckRun{
+		"head1234567890": {{
+			ID:     9,
+			Name:   DefaultCheckName,
+			Status: "queued",
+			Output: fc.updated[0].Output,
+			App: &struct {
+				ID   int64  `json:"id"`
+				Slug string `json:"slug"`
+			}{ID: 777, Slug: "substrate-owners-bot"},
+		}},
+	}
+	sweepRes, err := RunSweep(context.Background(), fc, Options{
+		Owner:       "o",
+		Repo:        "r",
+		OwnersAppID: 777,
+		DetailsURL:  "https://github.com/o/automation-runner/actions/runs/99",
+	}, 0)
+	if err != nil || len(sweepRes) != 1 || sweepRes[0].Published {
+		t.Fatalf("expected sweep dedup skip despite newer DetailsURL, res=%+v err=%v", sweepRes, err)
+	}
+
+	for _, bad := range []string{"http://github.com/o/r/actions/runs/1", "javascript:alert(1)", "https://"} {
+		if _, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", HeadSHA: "head1234567890", DetailsURL: bad}); err == nil {
+			t.Errorf("Run accepted invalid DetailsURL %q", bad)
+		}
+		if _, err := RunSweep(context.Background(), fc, Options{Owner: "o", Repo: "r", OwnersAppID: 777, DetailsURL: bad}, 0); err == nil {
+			t.Errorf("RunSweep accepted invalid DetailsURL %q", bad)
+		}
+	}
+}
