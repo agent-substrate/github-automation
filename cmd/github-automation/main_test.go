@@ -79,6 +79,16 @@ func TestRecordedEventReplay(t *testing.T) {
 			default:
 				_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[{"number":42,"headRefOid":"forksha42","baseRefName":"main","updatedAt":"2026-12-09T03:00:00Z","isDraft":false}]}}}}`))
 			}
+		case r.URL.Path == "/installation/repositories":
+			_, _ = w.Write([]byte(`{"total_count":5,"repositories":[{"id":101,"name":"test-repo","owner":{"login":"agent-substrate"}},{"id":102,"name":"substrate","owner":{"login":"agent-substrate"}},{"id":103,"name":"archived-repo","owner":{"login":"agent-substrate"},"archived":true},{"id":104,"name":"other-org-repo","owner":{"login":"other-org"}},{"id":105,"name":"automation-runner","owner":{"login":"agent-substrate"}}]}`))
+		case r.URL.Path == "/orgs/agent-substrate/repos":
+			_, _ = w.Write([]byte(`[{"id":101,"name":"test-repo","owner":{"login":"agent-substrate"}},{"id":106,"name":"env","owner":{"login":"agent-substrate"}},{"id":102,"name":"substrate","owner":{"login":"agent-substrate"}},{"id":107,"name":"github-admin","owner":{"login":"agent-substrate"}}]`))
+		case r.URL.Path == "/repos/agent-substrate/substrate":
+			_, _ = w.Write([]byte(`{"id":1,"name":"substrate","owner":{"login":"agent-substrate"}}`))
+		case r.URL.Path == "/repos/agent-substrate/secret-repo":
+			_, _ = w.Write([]byte(`{"id":2,"name":"secret-repo","owner":{"login":"agent-substrate"},"private":true}`))
+		case r.URL.Path == "/repos/agent-substrate/old-alias":
+			_, _ = w.Write([]byte(`{"id":3,"name":"new-name","owner":{"login":"agent-substrate"}}`))
 		case r.URL.Path == "/repos/agent-substrate/substrate/pulls/42":
 			_, _ = w.Write([]byte(`{
 				"number":42,"node_id":"PR_42","state":"open","body":"Fixes #100\n","commits":1,"changed_files":1,
@@ -133,6 +143,14 @@ func TestRecordedEventReplay(t *testing.T) {
 		case r.URL.Path == "/repos/agent-substrate/substrate/actions/runs/702/approve" && r.Method == http.MethodPost:
 			gotApprovedRun = true
 			w.WriteHeader(http.StatusCreated)
+		case r.URL.Path == "/repos/agent-substrate/substrate/issues/comments/901" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"id":901,"issue_url":"https://api.github.com/repos/agent-substrate/substrate/issues/42","body":"/enqueue","user":{"id":20,"login":"netowner","type":"User"}}`))
+		case r.URL.Path == "/repos/agent-substrate/substrate/issues/comments/902" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"id":902,"issue_url":"https://api.github.com/repos/agent-substrate/substrate/issues/99","body":"/enqueue","user":{"id":20,"login":"netowner","type":"User"}}`))
+		case r.URL.Path == "/repos/agent-substrate/substrate/issues/comments/903" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"id":903,"issue_url":"https://api.github.com/repos/agent-substrate/substrate/issues/42","body":"/enqueue","user":{"id":30,"login":"outsider","type":"User"}}`))
+		case r.URL.Path == "/repos/agent-substrate/substrate/issues/comments/999" && r.Method == http.MethodGet:
+			http.NotFound(w, r)
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
 			http.NotFound(w, r)
@@ -186,16 +204,57 @@ func TestRecordedEventReplay(t *testing.T) {
 		}
 	})
 
-	t.Run("check_run merge-queue enqueue", func(t *testing.T) {
-		// Override mergeQueue query result to empty so PR #42 is not already queued.
-		ev := writeEvent("check_run.json", `{"check_run":{"head_sha":"forksha42"}}`)
+	t.Run("head-sha merge-queue reconcile", func(t *testing.T) {
 		var out, errBuf bytes.Buffer
-		if err := run(context.Background(), []string{"merge-queue", "--event-path=" + ev, "--owners-app-id=888"}, &out, &errBuf); err != nil {
+		if err := run(context.Background(), []string{"merge-queue", "--event-path=", "--head-sha=forksha42", "--owners-app-id=888"}, &out, &errBuf); err != nil {
 			t.Fatalf("merge-queue failed: %v", err)
 		}
 		// PR #42 is already in the mocked mergeQueue above so noop is expected cleanly
 		if !strings.Contains(out.String(), "already in merge queue") && !gotEnqueued {
 			t.Errorf("unexpected merge-queue output: %q", out.String())
+		}
+	})
+
+	t.Run("runner-config validate, resolve, and list", func(t *testing.T) {
+		cfgPath := writeEvent("repos.json", `{"default":{"branches":"main"},"exclude":["substrate"],"repos":{"test-repo":{"branches":"main,release-*,!release-1.0"}}}`)
+		outFile := filepath.Join(t.TempDir(), "github_output")
+		var out, errBuf bytes.Buffer
+		if err := run(context.Background(), []string{"runner-config", "validate", "--file=" + cfgPath, "--self-repo=automation-runner"}, &out, &errBuf); err != nil {
+			t.Fatalf("validate failed: %v", err)
+		}
+		if err := run(context.Background(), []string{"runner-config", "resolve", "--file=" + cfgPath, "--self-repo=automation-runner", "--mode=reconcile", "--repo=test-repo", "--head-sha=" + strings.Repeat("b", 40), "--github-output=" + outFile}, &out, &errBuf); err != nil {
+			t.Fatalf("resolve failed: %v", err)
+		}
+		data, err := os.ReadFile(outFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(data), "default_branch=main\n") || !strings.Contains(string(data), "merge_method=SQUASH\n") {
+			t.Fatalf("unexpected resolve output:\n%s", data)
+		}
+		out.Reset()
+		if err := run(context.Background(), []string{"runner-config", "list", "--file=" + cfgPath, "--self-repo=automation-runner", "--owner=agent-substrate", "--since=45m"}, &out, &errBuf); err != nil {
+			t.Fatalf("list installation failed: %v", err)
+		}
+		if out.String() != "repos=[\"test-repo\"]\nrepo_ids=[101]\nsince=45m\n" {
+			t.Fatalf("unexpected installation list output: %q", out.String())
+		}
+		out.Reset()
+		if err := run(context.Background(), []string{"runner-config", "list", "--file=" + cfgPath, "--self-repo=automation-runner", "--owner=agent-substrate", "--source=org"}, &out, &errBuf); err != nil {
+			t.Fatalf("list org failed: %v", err)
+		}
+		if out.String() != "repos=[\"env\",\"test-repo\"]\nrepo_ids=[106,101]\nsince=45m\n" {
+			t.Fatalf("unexpected org list output: %q", out.String())
+		}
+		staleCfg := writeEvent("stale-repos.json", `{"default":{"branches":"main"},"exclude":["missing-repo"]}`)
+		if err := run(context.Background(), []string{"runner-config", "list", "--file=" + staleCfg, "--self-repo=automation-runner", "--owner=agent-substrate", "--source=org"}, &out, &errBuf); err == nil {
+			t.Fatal("expected error for stale exclude entry with --source=org")
+		}
+		if err := run(context.Background(), []string{"owners-check", "--event-path=", "--repo=agent-substrate/secret-repo", "--branches=main", "--sweep"}, &out, &errBuf); err == nil {
+			t.Fatal("expected error for private repository")
+		}
+		if err := run(context.Background(), []string{"merge-queue", "--event-path=", "--repo=agent-substrate/old-alias", "--branches=main", "--sweep-queued"}, &out, &errBuf); err == nil {
+			t.Fatal("expected error for renamed repository alias")
 		}
 	})
 
@@ -242,6 +301,53 @@ func TestRecordedEventReplay(t *testing.T) {
 		missingComment := writeEvent("missing-comment.json", `{"action":"created","issue":{"number":42,"pull_request":{"url":"x"}}}`)
 		if err := run(context.Background(), []string{"merge-queue", "--event-path=" + missingComment, "--owners-app-id=888"}, &out, &errBuf); err == nil {
 			t.Fatal("expected issue_comment payload without comment to fail")
+		}
+	})
+
+	t.Run("merge-queue --comment-id live fetch", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		if err := run(context.Background(), []string{"merge-queue", "--event-path=", "--pr=42", "--comment-id=901", "--owners-app-id=888"}, &out, &errBuf); err != nil {
+			t.Fatalf("merge-queue --comment-id=901 failed: %v", err)
+		}
+		if !strings.Contains(out.String(), "already in merge queue") {
+			t.Errorf("expected authorized live comment to reconcile PR #42, got %q", out.String())
+		}
+		if err := run(context.Background(), []string{"merge-queue", "--event-path=", "--pr=42", "--comment-id=902", "--owners-app-id=888"}, &out, &errBuf); err == nil {
+			t.Fatal("expected comment belonging to PR #99 to fail")
+		}
+		out.Reset()
+		if err := run(context.Background(), []string{"merge-queue", "--event-path=", "--pr=42", "--comment-id=903", "--owners-app-id=888"}, &out, &errBuf); err != nil {
+			t.Fatalf("merge-queue --comment-id=903 failed: %v", err)
+		}
+		if !strings.Contains(out.String(), "not in main OWNERS") {
+			t.Errorf("expected outsider comment noop, got %q", out.String())
+		}
+		for _, args := range [][]string{
+			{"merge-queue", "--event-path=", "--comment-id=901", "--owners-app-id=888"},
+			{"merge-queue", "--event-path=", "--pr=42", "--head-sha=forksha42", "--comment-id=901", "--owners-app-id=888"},
+			{"merge-queue", "--event-path=", "--pr=42", "--comment-id=901", "--dequeue=true", "--owners-app-id=888"},
+			{"merge-queue", "--event-path=", "--pr=42", "--comment-id=-1", "--owners-app-id=888"},
+			{"merge-queue", "--event-path=", "--pr=42", "--comment-id=999", "--owners-app-id=888"},
+			{"merge-queue", "--event-path=", "--sweep-queued", "--pr=42", "--owners-app-id=888"},
+		} {
+			if err := run(context.Background(), args, &out, &errBuf); err == nil {
+				t.Errorf("expected %v to fail", args)
+			}
+		}
+		t.Setenv("GITHUB_EVENT_NAME", "issue_comment")
+		if err := run(context.Background(), []string{"merge-queue", "--event-path=", "--pr=42", "--comment-id=901", "--owners-app-id=888"}, &out, &errBuf); err == nil {
+			t.Fatal("expected --comment-id with GITHUB_EVENT_NAME=issue_comment to fail")
+		}
+		for _, raw := range []string{
+			"",
+			"http://api.github.com/repos/o/r/issues/42",
+			"https://api.github.com/repos/other/r/issues/42",
+			"https://api.github.com/repos/o/r/issues/42?x=1",
+			"https://api.github.com/repos/o/r/issues/42#frag",
+		} {
+			if commentMatchesIssue(raw, "o", "r", 42) {
+				t.Errorf("expected commentMatchesIssue(%q) to be false", raw)
+			}
 		}
 	})
 
@@ -321,6 +427,8 @@ func TestOwnersCheckSynchronizeEvaluatesBeforeSHA(t *testing.T) {
 				"pageInfo":{"hasNextPage":false,"endCursor":""},
 				"nodes":[{"number":43,"headRefOid":"oldsha"}]
 			}}}}`))
+		case r.URL.Path == "/repos/o/r":
+			_, _ = w.Write([]byte(`{"id":1,"name":"r","owner":{"login":"o"}}`))
 		case r.URL.Path == "/repos/o/r/pulls/42":
 			if errOnce {
 				errOnce = false

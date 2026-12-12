@@ -28,7 +28,8 @@
 
 ## Missing Queues And Fork Workflow Edits
 
-- With `auto_merge` disabled (default), encountering a matched branch without a merge queue (`ErrNoMergeQueue`) returns an error. With `auto_merge` enabled, `ErrNoMergeQueue` is treated as not queued so auto-merge works on branches without a queue.
+- With `auto_merge` disabled (default), encountering a matched branch without a merge queue (`ErrNoMergeQueue`) returns an error during targeted reconciles. With `auto_merge` enabled, or during `--sweep-queued`, `ErrNoMergeQueue` is treated as an empty queue.
+- `--sweep-queued` inspects literal managed branch patterns plus active branches with `refs/heads/gh-readonly-queue/*` refs, joins per-branch listing errors without aborting other branches, and only dequeues (or disables auto-merge on) ineligible queued pull requests. It never calls `enqueuePullRequest`.
 - If GitHub refuses `enqueuePullRequest` or `enablePullRequestAutoMerge` because required status checks are still running, `merge-queue` logs `waiting_for_ci` and exits cleanly.
 - If GitHub refuses the call because a fork pull request edits `.github/workflows/*` and `substrate-merge-bot` intentionally lacks `workflows: write`, `merge-queue` posts or updates a single bot comment marked `<!-- github-automation:merge-queue -->` asking a maintainer with Write access to enqueue manually.
 

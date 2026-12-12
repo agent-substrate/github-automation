@@ -26,35 +26,38 @@ import (
 )
 
 type fakeClient struct {
-	branchSHAs        map[string]string
-	branchSHASeq      map[string][]string
-	branchSHACalls    map[string]int
-	owners            map[string]map[string][]byte // sha -> path -> content
-	prs               map[int]*gh.PullRequest
-	prSeq             map[int][]*gh.PullRequest
-	prCalls           map[int]int
-	openPRs           []gh.OpenPullRequestSummary
-	openBySHA         map[string][]int
-	openBySHACalls    int
-	matchingRefs      []gh.GitRef
-	files             map[int][]gh.PullRequestFile
-	reviews           map[int][]gh.Review
-	baseRefChanged    map[int]time.Time
-	baseRefChangedErr map[int]error
-	checkRuns         map[string][]gh.CheckRun
-	lastCheckAppID    int64
-	cmp               *gh.Comparison
-	cmpByBase         map[string]*gh.Comparison
-	lastCmpBase       string
-	lastCmpHead       string
-	commitFiles       map[string][]gh.PullRequestFile
-	mqEntries         []gh.MergeQueueEntry
-	callOrder         []string
-	createCheckErr    error
-	failCompleted     error
-	created           []gh.CheckRunRequest
-	updated           []gh.CheckRunRequest
-	updatedIDs        []int64
+	branchSHAs            map[string]string
+	branchSHASeq          map[string][]string
+	branchSHACalls        map[string]int
+	owners                map[string]map[string][]byte // sha -> path -> content
+	prs                   map[int]*gh.PullRequest
+	prSeq                 map[int][]*gh.PullRequest
+	prCalls               map[int]int
+	openPRs               []gh.OpenPullRequestSummary
+	openBySHA             map[string][]int
+	openBySHAErr          error
+	openBySHACalls        int
+	matchingRefs          []gh.GitRef
+	matchingRefsErr       error
+	lastMatchingRefPrefix string
+	files                 map[int][]gh.PullRequestFile
+	reviews               map[int][]gh.Review
+	baseRefChanged        map[int]time.Time
+	baseRefChangedErr     map[int]error
+	checkRuns             map[string][]gh.CheckRun
+	lastCheckAppID        int64
+	cmp                   *gh.Comparison
+	cmpByBase             map[string]*gh.Comparison
+	lastCmpBase           string
+	lastCmpHead           string
+	commitFiles           map[string][]gh.PullRequestFile
+	mqEntries             []gh.MergeQueueEntry
+	callOrder             []string
+	createCheckErr        error
+	failCompleted         error
+	created               []gh.CheckRunRequest
+	updated               []gh.CheckRunRequest
+	updatedIDs            []int64
 }
 
 func (f *fakeClient) GetBranchHeadSHA(_ context.Context, _, _, branch string) (string, error) {
@@ -118,9 +121,16 @@ func (f *fakeClient) ListOpenPullRequests(context.Context, string, string, time.
 }
 func (f *fakeClient) ListOpenPullRequestsByHeadSHA(_ context.Context, _, _, sha string) ([]int, error) {
 	f.openBySHACalls++
+	if f.openBySHAErr != nil {
+		return nil, f.openBySHAErr
+	}
 	return f.openBySHA[sha], nil
 }
-func (f *fakeClient) ListMatchingRefs(context.Context, string, string, string) ([]gh.GitRef, error) {
+func (f *fakeClient) ListMatchingRefs(_ context.Context, _, _, prefix string) ([]gh.GitRef, error) {
+	f.lastMatchingRefPrefix = prefix
+	if f.matchingRefsErr != nil {
+		return nil, f.matchingRefsErr
+	}
 	return f.matchingRefs, nil
 }
 func (f *fakeClient) ListPullRequestFiles(_ context.Context, _, _ string, n int) ([]gh.PullRequestFile, error) {
@@ -979,10 +989,14 @@ func TestMergeGroupVerification(t *testing.T) {
 		}
 	})
 
-	t.Run("fails closed on unmapped commit and patches failure check run", func(t *testing.T) {
+	t.Run("fails closed on unmapped active merge queue ref and patches failure check run", func(t *testing.T) {
 		fc := baseFixture()
 		fc.cmp = &gh.Comparison{Status: "ahead", TotalCommits: 1, Commits: []gh.Commit{{SHA: "mystery"}}}
 		fc.mqEntries = nil
+		var qRef gh.GitRef
+		qRef.Ref = "refs/heads/gh-readonly-queue/main/pr-1-abc"
+		qRef.Object.SHA = "mystery"
+		fc.matchingRefs = []gh.GitRef{qRef}
 
 		_, err := Run(context.Background(), fc, Options{
 			Owner: "o", Repo: "r", BaseRef: "main",
@@ -991,8 +1005,109 @@ func TestMergeGroupVerification(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error on unmapped merge_group commit")
 		}
+		if fc.lastMatchingRefPrefix != "heads/gh-readonly-queue/main/" {
+			t.Fatalf("expected matching-refs prefix heads/gh-readonly-queue/main/, got %q", fc.lastMatchingRefPrefix)
+		}
 		if len(fc.created) != 1 || fc.created[0].Status != "in_progress" || len(fc.updated) != 1 || fc.updated[0].Status != "completed" || fc.updated[0].Conclusion != "failure" {
 			t.Fatalf("expected in_progress patched to completed/failure check run, got created=%+v updated=%+v", fc.created, fc.updated)
+		}
+	})
+
+	t.Run("skips non-queue SHA, sub-branch queue ref prefix, and unmanaged base without writing a check run", func(t *testing.T) {
+		fc := baseFixture()
+		fc.mqEntries = nil
+		fc.matchingRefs = nil
+
+		res, err := Run(context.Background(), fc, Options{
+			Owner: "o", Repo: "r", BaseRef: "refs/heads/main",
+			ManagedBases:   []string{"main"},
+			MergeGroupHead: "prhead123",
+		})
+		if err != nil || !res.SkippedNoPR {
+			t.Fatalf("expected unqueued merge_group SHA to skip cleanly, got res=%+v err=%v", res, err)
+		}
+		if len(fc.created) != 0 || len(fc.updated) != 0 {
+			t.Fatalf("expected no check run writes for unqueued SHA, got created=%+v updated=%+v", fc.created, fc.updated)
+		}
+
+		// queue ref on release/v1 must not confirm base branch release
+		var subRef gh.GitRef
+		subRef.Ref = "refs/heads/gh-readonly-queue/release/v1/pr-9-abc"
+		subRef.Object.SHA = "subbranchsha"
+		fc.matchingRefs = []gh.GitRef{subRef}
+		res, err = Run(context.Background(), fc, Options{
+			Owner: "o", Repo: "r", BaseRef: "refs/heads/release",
+			ManagedBases:   []string{"release", "release/*"},
+			MergeGroupHead: "subbranchsha",
+		})
+		if err != nil || !res.SkippedNoPR || len(fc.created) != 0 || len(fc.updated) != 0 {
+			t.Fatalf("expected sub-branch queue ref to skip without check run writes, got res=%+v err=%v created=%+v updated=%+v", res, err, fc.created, fc.updated)
+		}
+		if fc.lastMatchingRefPrefix != "heads/gh-readonly-queue/release/" {
+			t.Fatalf("expected prefix heads/gh-readonly-queue/release/, got %q", fc.lastMatchingRefPrefix)
+		}
+
+		res, err = Run(context.Background(), fc, Options{
+			Owner: "o", Repo: "r", BaseRef: "refs/heads/release-1.0",
+			ManagedBases:   []string{"main", "release-*", "!release-1.0"},
+			MergeGroupHead: "mqrelease10",
+		})
+		if err != nil || !res.SkippedNoPR {
+			t.Fatalf("expected unmanaged merge_group base to skip cleanly, got res=%+v err=%v", res, err)
+		}
+		if len(fc.created) != 0 || len(fc.updated) != 0 {
+			t.Fatalf("expected no check run writes for unmanaged base, got created=%+v updated=%+v", fc.created, fc.updated)
+		}
+	})
+
+	t.Run("does not write fail-closed check run before confirming target SHA", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			setup func(*fakeClient)
+			opts  Options
+		}{
+			{
+				name:  "ListOpenPullRequestsByHeadSHA error",
+				setup: func(fc *fakeClient) { fc.openBySHAErr = errors.New("graphql rate limit") },
+				opts:  Options{Owner: "o", Repo: "r", HeadSHA: "unverifiedsha"},
+			},
+			{
+				name:  "runByHeadSHA GetPullRequest error",
+				setup: func(fc *fakeClient) { fc.openBySHA = map[string][]int{"unverifiedsha": {999}} },
+				opts:  Options{Owner: "o", Repo: "r", HeadSHA: "unverifiedsha"},
+			},
+			{
+				name: "isActiveMergeQueueHead error",
+				setup: func(fc *fakeClient) {
+					fc.openBySHA = map[string][]int{"unverifiedsha": {7}}
+					fc.prs[7] = &gh.PullRequest{Number: 7, State: "open", Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "unverifiedsha"}}
+					fc.matchingRefsErr = errors.New("refs failure")
+				},
+				opts: Options{Owner: "o", Repo: "r", HeadSHA: "unverifiedsha"},
+			},
+			{
+				name:  "runFromPR GetPullRequest error",
+				setup: func(*fakeClient) {},
+				opts:  Options{Owner: "o", Repo: "r", PRNumber: 999, HeadSHA: "unverifiedsha"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fc := baseFixture()
+				tc.setup(fc)
+				if _, err := Run(context.Background(), fc, tc.opts); err == nil {
+					t.Fatal("expected error")
+				}
+				if len(fc.created) != 0 || len(fc.updated) != 0 {
+					t.Fatalf("expected no check run writes before confirmation, got created=%+v updated=%+v", fc.created, fc.updated)
+				}
+			})
+		}
+	})
+
+	t.Run("RunSweep rejects negative since", func(t *testing.T) {
+		fc := baseFixture()
+		if _, err := RunSweep(context.Background(), fc, Options{Owner: "o", Repo: "r", OwnersAppID: 1}, -time.Second); err == nil {
+			t.Fatal("expected negative since to fail")
 		}
 	})
 

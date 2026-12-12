@@ -432,9 +432,17 @@ type Label struct {
 	Name string `json:"name"`
 }
 
-// Repository holds the full name attached to PR and workflow refs
+// Repository holds GitHub repository metadata from payloads and listing endpoints
 type Repository struct {
+	ID       int64  `json:"id"`
+	Name     string `json:"name"`
 	FullName string `json:"full_name"`
+	Owner    struct {
+		Login string `json:"login"`
+	} `json:"owner"`
+	Private  bool `json:"private"`
+	Archived bool `json:"archived"`
+	Disabled bool `json:"disabled"`
 }
 
 // AutoMerge records GitHub auto-merge state from the pull request payload
@@ -533,9 +541,10 @@ func (i *Issue) HasLabel(name string) bool {
 
 // IssueComment represents an issue or PR comment
 type IssueComment struct {
-	ID   int64  `json:"id"`
-	Body string `json:"body"`
-	User User   `json:"user"`
+	ID       int64  `json:"id"`
+	IssueURL string `json:"issue_url"`
+	Body     string `json:"body"`
+	User     User   `json:"user"`
 }
 
 // CheckRunOutput holds the title and markdown summary for a check run
@@ -623,6 +632,62 @@ type OpenPullRequestSummary struct {
 	BaseRefName string
 	UpdatedAt   time.Time
 	IsDraft     bool
+}
+
+// GetRepository fetches metadata for owner/repo
+func (c *Client) GetRepository(ctx context.Context, owner, repo string) (*Repository, error) {
+	u := fmt.Sprintf("%s/repos/%s/%s", c.baseURL, url.PathEscape(owner), url.PathEscape(repo))
+	var out Repository
+	if _, err := c.doJSON(ctx, http.MethodGet, u, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListInstallationRepositories returns active public repositories owned by owner in the current App installation
+func (c *Client) ListInstallationRepositories(ctx context.Context, owner string) ([]Repository, error) {
+	next := fmt.Sprintf("%s/installation/repositories?per_page=100", c.baseURL)
+	var all []Repository
+	const maxPages = 20
+	for page := 0; next != ""; page++ {
+		if page >= maxPages {
+			return nil, fmt.Errorf("pagination exceeded %d pages at %s", maxPages, next)
+		}
+		var resp struct {
+			Repositories []Repository `json:"repositories"`
+		}
+		hdr, err := c.doJSON(ctx, http.MethodGet, next, nil, &resp)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, resp.Repositories...)
+		next, err = parseNextLink(hdr.Get("Link"), c.baseURL)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return filterActiveOrgRepos(all, owner), nil
+}
+
+// ListOrgRepositories returns active public repositories owned by org
+func (c *Client) ListOrgRepositories(ctx context.Context, org string) ([]Repository, error) {
+	u := fmt.Sprintf("%s/orgs/%s/repos?type=public&per_page=100", c.baseURL, url.PathEscape(org))
+	all, err := getPaginated[Repository](ctx, c, u, 20)
+	if err != nil {
+		return nil, err
+	}
+	return filterActiveOrgRepos(all, org), nil
+}
+
+func filterActiveOrgRepos(repos []Repository, owner string) []Repository {
+	out := make([]Repository, 0, len(repos))
+	for _, r := range repos {
+		if !strings.EqualFold(r.Owner.Login, owner) || r.Private || r.Archived || r.Disabled {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 // GitRef represents an entry returned by the Git matching-refs API
@@ -936,6 +1001,16 @@ func (c *Client) GetIssue(ctx context.Context, owner, repo string, number int) (
 		return nil, err
 	}
 	return &issue, nil
+}
+
+// GetIssueComment fetches a single issue or PR comment by numeric ID
+func (c *Client) GetIssueComment(ctx context.Context, owner, repo string, commentID int64) (*IssueComment, error) {
+	u := fmt.Sprintf("%s/repos/%s/%s/issues/comments/%d", c.baseURL, url.PathEscape(owner), url.PathEscape(repo), commentID)
+	var cm IssueComment
+	if _, err := c.doJSON(ctx, http.MethodGet, u, nil, &cm); err != nil {
+		return nil, err
+	}
+	return &cm, nil
 }
 
 // ListIssueComments lists comments on an issue or PR

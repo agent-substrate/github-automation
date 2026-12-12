@@ -2,20 +2,24 @@
 
 Go CLI and reusable GitHub Actions workflows for PR automation across Agent Substrate repositories:
 
-- `pr-gate`: enforces the `ready-for-pr` issue gate on open pull requests (zero secrets, `GITHUB_TOKEN` only).
-- `retest`: handles `/retest` and `/ok-to-test` comments authorized via live `OWNERS` (zero secrets, `GITHUB_TOKEN` only).
+- `pr-gate`: enforces the `ready-for-pr` issue gate on open pull requests (`GITHUB_TOKEN` only, no extra secrets).
+- `retest`: handles `/retest` and `/ok-to-test` comments authorized via live `OWNERS` (`GITHUB_TOKEN` only, no extra secrets).
 - `owners-check`: evaluates path-scoped `OWNERS` approvals against live `refs/heads/<base_ref>` and reports the pinned `owners` Check Run via `substrate-owners-bot`.
-- `merge-queue`: enqueues approved pull requests pinned to `expectedHeadOid`, handles `/enqueue` comments authorized via live default-branch `OWNERS`, and dequeues on `DO NOT MERGE`, draft, or revoked approval via `substrate-merge-bot`.
+- `merge-queue`: enqueues approved pull requests pinned to `expectedHeadOid`, handles `/enqueue` comments fetched live by comment ID and authorized via default-branch `OWNERS`, and dequeues on `DO NOT MERGE`, draft, or revoked approval via `substrate-merge-bot`.
+- `runner-config`: validates `automation-runner`'s default-in `repos.json`, filters installed or org repositories against `exclude`, and resolves untrusted `workflow_dispatch` inputs.
+
+`owners-check` and `merge-queue` run exclusively from an org-admin-only `automation-runner` repository holding the `substrate-owners-bot` and `substrate-merge-bot` keys. Managed repositories only call `nudge.yaml` with an `actions:write`-only doorbell App installed on `automation-runner`.
 
 Admin-only repository and org settings (such as per-branch merge queue rulesets for `release-X.Y` branches) live in `agent-substrate/github-admin`.
 
 ## Documentation
 
+- [docs/using.md](docs/using.md): contributor, reviewer, and approver guide for pull requests, reviews, holds, and slash commands.
 - [docs/pr-gate.md](docs/pr-gate.md): issue-linking keywords, exemptions, dry-run and closing behavior.
 - [docs/owners.md](docs/owners.md): `OWNERS` syntax, inheritance, review rules, Check Run states, and `merge_group` verification.
-- [docs/merge-queue.md](docs/merge-queue.md): reconciliation, shared head SHAs, hold handling, and fork workflow caveats.
+- [docs/merge-queue.md](docs/merge-queue.md): reconciliation, shared head SHAs, queued sweeps, hold handling, and fork workflow caveats.
 - [docs/commands.md](docs/commands.md): `/retest`, `/ok-to-test`, and `/enqueue` parsing and authorization.
-- [docs/workflows.md](docs/workflows.md): reusable workflow pinning, environments and secrets, branch matching, triggers, sweeps, and Actions constraints.
+- [docs/workflows.md](docs/workflows.md): doorbell architecture, pinning, release verification, releasing and upgrading, environments and secrets, `repos.json`, sweeps, and Actions constraints.
 
 ## Local Usage
 

@@ -32,8 +32,8 @@ import (
 const (
 	DefaultCheckName     = "owners"
 	DefaultHoldLabel     = "DO NOT MERGE"
+	MergeQueueRefPrefix  = "heads/gh-readonly-queue/"
 	evaluatingTitle      = "Evaluating OWNERS"
-	mergeQueueRefPrefix  = "heads/gh-readonly-queue/"
 	sweepInProgressGrace = 10 * time.Minute
 	maxCheckSummaryBytes = 60000
 	summaryTruncSuffix   = "\n\n... (truncated)"
@@ -163,12 +163,12 @@ func runInternal(ctx context.Context, client Client, opts Options, skipUnchanged
 	if opts.nowFn != nil {
 		now = opts.nowFn
 	}
-	targetSHA := opts.MergeGroupHead
-	if targetSHA == "" {
-		targetSHA = opts.HeadSHA
-	}
+	var targetSHA string
 	var inProgressID int64
 	markInProgress := func(sha string) error {
+		if sha != "" {
+			targetSHA = sha
+		}
 		if opts.DryRun || skipUnchanged || inProgressID != 0 || sha == "" {
 			return nil
 		}
@@ -176,7 +176,6 @@ func runInternal(ctx context.Context, client Client, opts Options, skipUnchanged
 		if opts.MergeGroupHead != "" {
 			initialStatus = "in_progress"
 		}
-		targetSHA = sha
 		cr, err := client.CreateCheckRun(ctx, opts.Owner, opts.Repo, gh.CheckRunRequest{
 			Name:      opts.CheckName,
 			HeadSHA:   sha,
@@ -208,12 +207,9 @@ func runInternal(ctx context.Context, client Client, opts Options, skipUnchanged
 	)
 	switch {
 	case opts.MergeGroupHead != "":
-		if err = markInProgress(opts.MergeGroupHead); err != nil {
-			return nil, err
-		}
-		res, err = runMergeGroupWithRetry(ctx, client, opts)
+		res, err = runMergeGroupWithRetry(ctx, client, opts, markInProgress)
 	case opts.PRNumber > 0:
-		res, snapshots, targetSHA, err = runFromPR(ctx, client, opts, markInProgress)
+		res, snapshots, err = runFromPR(ctx, client, opts, markInProgress)
 	case opts.HeadSHA != "":
 		res, snapshots, err = runByHeadSHA(ctx, client, opts, opts.HeadSHA, nil, candidatePRNums, markInProgress)
 	default:
@@ -349,6 +345,18 @@ func matchesOrSupersedesLatest(runs []gh.CheckRun, checkName string, filterAppID
 		latest.Output.Summary == summary
 }
 
+// SplitBranchPatterns splits a comma-separated branch pattern list while preserving empty elements for validation.
+func SplitBranchPatterns(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	for i, p := range parts {
+		parts[i] = strings.TrimSpace(p)
+	}
+	return parts
+}
+
 // ValidateBranchPatterns checks branch patterns using path.Match syntax.
 // Entries starting with "!" exclude matching branches; "*" does not cross "/".
 func ValidateBranchPatterns(patterns []string) error {
@@ -414,6 +422,9 @@ func isManagedBase(baseRef string, managedBases []string) bool {
 // RunSweep re-evaluates recently updated open PRs grouped by head SHA, skipping unchanged check runs.
 // Requires opts.OwnersAppID > 0 unless opts.DryRun is true.
 func RunSweep(ctx context.Context, client Client, opts Options, since time.Duration) ([]*Result, error) {
+	if since < 0 {
+		return nil, fmt.Errorf("since must be non-negative, got %s", since)
+	}
 	if !opts.DryRun && opts.OwnersAppID <= 0 {
 		return nil, fmt.Errorf("owners-app-id must be > 0 when sweep is enabled without dry-run")
 	}
@@ -477,38 +488,54 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 	return results, errors.Join(errs...)
 }
 
-func runFromPR(ctx context.Context, client Client, opts Options, markInProgress func(string) error) (*Result, []*gh.PullRequest, string, error) {
+func runFromPR(ctx context.Context, client Client, opts Options, markInProgress func(string) error) (*Result, []*gh.PullRequest, error) {
 	pr, err := client.GetPullRequest(ctx, opts.Owner, opts.Repo, opts.PRNumber)
 	if err != nil {
-		return nil, nil, opts.HeadSHA, fmt.Errorf("failed to get PR #%d: %w", opts.PRNumber, err)
+		return nil, nil, fmt.Errorf("failed to get PR #%d: %w", opts.PRNumber, err)
 	}
 	if opts.HeadSHA != "" && !strings.EqualFold(pr.Head.SHA, opts.HeadSHA) {
 		return &Result{
 			TargetSHA:   opts.HeadSHA,
 			SkippedNoPR: true,
 			Title:       fmt.Sprintf("PR #%d head SHA moved from %s to %s", pr.Number, shortSHA(opts.HeadSHA), shortSHA(pr.Head.SHA)),
-		}, nil, "", nil
+		}, nil, nil
 	}
-	targetSHA := pr.Head.SHA
 	var seed *gh.PullRequest
 	if pr.State == "open" && isManagedBase(pr.Base.Ref, opts.ManagedBases) {
 		seed = pr
 	}
-	res, snapshots, err := runByHeadSHA(ctx, client, opts, targetSHA, seed, nil, markInProgress)
-	return res, snapshots, targetSHA, err
+	return runByHeadSHA(ctx, client, opts, pr.Head.SHA, seed, nil, markInProgress)
 }
 
 func isActiveMergeQueueHead(ctx context.Context, client Client, owner, repo, headSHA string) (bool, error) {
-	refs, err := client.ListMatchingRefs(ctx, owner, repo, mergeQueueRefPrefix)
+	return isActiveMergeQueueHeadPrefix(ctx, client, owner, repo, MergeQueueRefPrefix, headSHA, false)
+}
+
+func isActiveMergeQueueHeadPrefix(ctx context.Context, client Client, owner, repo, prefix, headSHA string, singleSegment bool) (bool, error) {
+	refs, err := client.ListMatchingRefs(ctx, owner, repo, prefix)
 	if err != nil {
 		return false, err
 	}
+	wantPrefix := "refs/" + prefix
 	for _, ref := range refs {
+		rest, ok := strings.CutPrefix(ref.Ref, wantPrefix)
+		if !ok || rest == "" || (singleSegment && strings.Contains(rest, "/")) {
+			continue
+		}
 		if ref.Object.SHA != "" && strings.EqualFold(ref.Object.SHA, headSHA) {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+func hasMergeQueueEntry(entries []gh.MergeQueueEntry, headSHA string) bool {
+	for _, e := range entries {
+		if e.HeadCommitOID != "" && strings.EqualFold(e.HeadCommitOID, headSHA) {
+			return true
+		}
+	}
+	return false
 }
 
 func runByHeadSHA(ctx context.Context, client Client, opts Options, headSHA string, seedPR *gh.PullRequest, candidatePRNums []int, markInProgress func(string) error) (*Result, []*gh.PullRequest, error) {
@@ -581,13 +608,21 @@ func runByHeadSHA(ctx context.Context, client Client, opts Options, headSHA stri
 	return buildResult(headSHA, opts.HoldLabel, decisions, true), snapshots, nil
 }
 
-func runMergeGroupWithRetry(ctx context.Context, client Client, opts Options) (*Result, error) {
+func runMergeGroupWithRetry(ctx context.Context, client Client, opts Options, markInProgress func(string) error) (*Result, error) {
 	if opts.BaseRef == "" {
 		return nil, fmt.Errorf("base-ref is required for merge_group evaluation")
 	}
 	baseBranch := strings.TrimPrefix(opts.BaseRef, "refs/heads/")
+	if !isManagedBase(baseBranch, opts.ManagedBases) {
+		return &Result{
+			TargetSHA:   opts.MergeGroupHead,
+			SkippedNoPR: true,
+			Title:       fmt.Sprintf("Branch %q is not OWNERS-managed", baseBranch),
+		}, nil
+	}
+	confirmed := false
 	for attempt := 0; attempt < 2; attempt++ {
-		res, liveBaseSHA, ancestorMerged, err := runMergeGroup(ctx, client, opts, baseBranch)
+		res, liveBaseSHA, ancestorMerged, err := runMergeGroup(ctx, client, opts, baseBranch, &confirmed, markInProgress)
 		if err == nil {
 			return res, nil
 		}
@@ -607,11 +642,30 @@ func prIsMerged(ctx context.Context, client PRClient, owner, repo string, number
 	return err == nil && pr.State != "open" && pr.Merged
 }
 
-func runMergeGroup(ctx context.Context, client Client, opts Options, baseBranch string) (*Result, string, bool, error) {
+func runMergeGroup(ctx context.Context, client Client, opts Options, baseBranch string, confirmed *bool, markInProgress func(string) error) (*Result, string, bool, error) {
 	// list queue entries before resolving branch head so an entry merging mid-check drops out of compare
 	entries, err := client.ListMergeQueueEntries(ctx, opts.Owner, opts.Repo, baseBranch)
 	if err != nil {
 		return nil, "", false, err
+	}
+	if !*confirmed {
+		if !hasMergeQueueEntry(entries, opts.MergeGroupHead) {
+			active, err := isActiveMergeQueueHeadPrefix(ctx, client, opts.Owner, opts.Repo, MergeQueueRefPrefix+baseBranch+"/", opts.MergeGroupHead, true)
+			if err != nil {
+				return nil, "", false, err
+			}
+			if !active {
+				return &Result{
+					TargetSHA:   opts.MergeGroupHead,
+					SkippedNoPR: true,
+					Title:       "Head SHA is not an active merge queue entry",
+				}, "", false, nil
+			}
+		}
+		if err := markInProgress(opts.MergeGroupHead); err != nil {
+			return nil, "", false, err
+		}
+		*confirmed = true
 	}
 	liveBaseSHA, err := client.GetBranchHeadSHA(ctx, opts.Owner, opts.Repo, baseBranch)
 	if err != nil {

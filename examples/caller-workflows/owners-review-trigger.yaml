@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # Copy into <consuming-repo>/.github/workflows/owners-review-trigger.yaml.
-# Cherry-pick this file to active release-* branches alongside owners-check.yaml,
+# Cherry-pick this file to active release-* branches alongside automation-nudge.yaml,
 # because pull_request_review loads from refs/pull/N/merge.
 #
 # 0-runner trigger: skips before runner allocation and emits workflow_run so
-# owners-check.yaml can evaluate reviews on 1 runner with App secrets.
+# automation-nudge.yaml can dispatch reconcile to automation-runner.
 name: owners-review-trigger
 on:
   pull_request_review:
