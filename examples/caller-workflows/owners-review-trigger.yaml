@@ -16,8 +16,10 @@
 # Cherry-pick this file to active release-* branches alongside automation-nudge.yaml,
 # because pull_request_review loads from refs/pull/N/merge.
 #
-# 0-runner trigger: skips before runner allocation and emits workflow_run so
-# automation-nudge.yaml can dispatch reconcile to automation-runner.
+# Filters out COMMENTED reviews and non-member/non-collaborator reviews before
+# runner allocation, and emits a successful workflow_run on approval,
+# changes_requested, or dismissal so automation-nudge.yaml dispatches reconcile.
+# Update alongside automation-nudge.yaml (which requires conclusion == 'success').
 name: owners-review-trigger
 on:
   pull_request_review:
@@ -27,7 +29,10 @@ permissions: {}
 
 jobs:
   trigger:
-    if: false
+    if: >-
+      (github.event.action == 'dismissed' || github.event.review.state != 'commented') &&
+      contains(fromJson('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association)
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - run: "true"

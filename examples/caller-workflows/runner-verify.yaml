@@ -86,18 +86,25 @@ jobs:
           want_if = "github.ref == 'refs/heads/main' && github.run_attempt == 1"
 
           expected = {
-              "reconcile.yaml": ".github/workflows/runner-reconcile.yaml",
-              "sweep.yaml": ".github/workflows/runner-sweep.yaml",
+              "reconcile.yaml": (".github/workflows/runner-reconcile.yaml", {"workflow_dispatch"}),
+              "sweep.yaml": (".github/workflows/runner-sweep.yaml", {"schedule", "workflow_dispatch"}),
           }
           seen = None
-          for name, rel_wf in expected.items():
+          for name, (rel_wf, want_triggers) in expected.items():
               doc = load_strict(wf_dir / name)
+              on_cfg = doc.get(True, doc.get("on"))
+              if not isinstance(on_cfg, dict) or set(on_cfg.keys()) != want_triggers:
+                  sys.exit(f"{name}: on triggers {sorted(on_cfg.keys()) if isinstance(on_cfg, dict) else on_cfg!r} must equal {sorted(want_triggers)}")
               if doc.get("permissions") != {}:
                   sys.exit(f"{name}: top-level permissions must be {{}}")
               jobs = doc.get("jobs", {})
               if len(jobs) != 1:
                   sys.exit(f"{name}: expected exactly one job")
               jname, job = next(iter(jobs.items()))
+              if "permissions" in job:
+                  sys.exit(f"{name}:{jname}: job-level permissions must not be set")
+              if job.get("secrets") != "inherit":
+                  sys.exit(f"{name}:{jname}: secrets must be 'inherit'")
               cond = str(job.get("if", "")).strip()
               expr_open = "$" + "{{"
               if cond.startswith(expr_open) and cond.endswith("}}"):
@@ -183,10 +190,23 @@ jobs:
           cache: false
       - name: Rebuild binary and verify SHA-256 and repos.json
         env:
+          AUTOMATION_REF: ${{ steps.pins.outputs.automation_ref }}
           BINARY_SHA256: ${{ steps.pins.outputs.binary_sha256 }}
           SELF_REPO: ${{ github.event.repository.name }}
         run: |
           set -euo pipefail
+          (
+            cd automation
+            if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
+              git fetch -q --unshallow --filter=blob:none --no-tags origin refs/heads/main
+            else
+              git fetch -q --filter=blob:none --no-tags origin refs/heads/main
+            fi
+            if ! git merge-base --is-ancestor "${AUTOMATION_REF}" FETCH_HEAD; then
+              >&2 printf 'automation_ref %s is not on origin main\n' "${AUTOMATION_REF}"
+              exit 1
+            fi
+          )
           bin="${RUNNER_TEMP}/github-automation"
           (
             cd automation

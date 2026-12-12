@@ -1178,9 +1178,9 @@ func buildResult(targetSHA, holdLabel string, decisions []PRDecision, groupByBas
 		if i > 0 {
 			b.WriteString("\n---\n\n")
 		}
-		fmt.Fprintf(&b, "### PR #%d (`%s` @ `%s`, head `%s`)\n\n", d.PRNumber, d.BaseRef, shortSHA(d.BaseSHA), shortSHA(d.HeadSHA))
+		fmt.Fprintf(&b, "### PR #%d (%s @ `%s`, head `%s`)\n\n", d.PRNumber, formatInlineCode(d.BaseRef), shortSHA(d.BaseSHA), shortSHA(d.HeadSHA))
 		if d.Held {
-			fmt.Fprintf(&b, "- Status: **held** (`%s` label present)\n", holdLabel)
+			fmt.Fprintf(&b, "- Status: **held** (%s label present)\n", formatInlineCode(holdLabel))
 		} else if d.Approved {
 			fmt.Fprintf(&b, "- Status: **approved** (%d paths covered)\n", d.PathsChecked)
 		} else {
@@ -1204,7 +1204,7 @@ func buildResult(targetSHA, holdLabel string, decisions []PRDecision, groupByBas
 				limit = 30
 			}
 			for _, u := range d.Uncovered[:limit] {
-				fmt.Fprintf(&b, "- `%s`: requires one of %s\n", u.Path, formatHandles(u.Approvers))
+				fmt.Fprintf(&b, "- %s: requires one of %s\n", formatInlineCode(u.Path), formatHandles(u.Approvers))
 			}
 			if len(d.Uncovered) > limit {
 				fmt.Fprintf(&b, "- ... and %d more uncovered paths\n", len(d.Uncovered)-limit)
@@ -1306,6 +1306,44 @@ func formatHandles(handles []string) string {
 		out[i] = "`" + h + "`"
 	}
 	return strings.Join(out, ", ")
+}
+
+// formatInlineCode renders s as a single-line CommonMark code span safe against backtick,
+// newline, and bidi/control character injection.
+func formatInlineCode(s string) string {
+	var clean strings.Builder
+	clean.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\n':
+			clean.WriteString(`\n`)
+		case r == '\r':
+			clean.WriteString(`\r`)
+		case r == '\t':
+			clean.WriteString(`\t`)
+		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
+			fmt.Fprintf(&clean, `\u%04x`, r)
+		default:
+			clean.WriteRune(r)
+		}
+	}
+	sanitized := clean.String()
+	maxTicks, curTicks := 0, 0
+	for _, r := range sanitized {
+		if r == '`' {
+			curTicks++
+			if curTicks > maxTicks {
+				maxTicks = curTicks
+			}
+		} else {
+			curTicks = 0
+		}
+	}
+	fence := strings.Repeat("`", maxTicks+1)
+	if len(sanitized) > 0 && (sanitized[0] == '`' || sanitized[len(sanitized)-1] == '`' || (sanitized[0] == ' ' && sanitized[len(sanitized)-1] == ' ')) {
+		return fence + " " + sanitized + " " + fence
+	}
+	return fence + sanitized + fence
 }
 
 func shortSHA(sha string) string {

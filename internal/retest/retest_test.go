@@ -68,19 +68,19 @@ func TestParseCommands(t *testing.T) {
 }
 
 type fakeClient struct {
-	pr               *gh.PullRequest
-	prSeq            []*gh.PullRequest
-	prCalls          int
-	lastForcePush    time.Time
-	forcePushSeq     []time.Time
-	forcePushCalls   int
-	forcePushErr     error
-	runs             []gh.WorkflowRun
-	owners           map[string][]byte
-	rerunErrs        map[int64]error
-	reran            []int64
-	reranAll         []int64
-	approved         []int64
+	pr             *gh.PullRequest
+	prSeq          []*gh.PullRequest
+	prCalls        int
+	lastForcePush  time.Time
+	forcePushSeq   []time.Time
+	forcePushCalls int
+	forcePushErr   error
+	runs           []gh.WorkflowRun
+	owners         map[string][]byte
+	rerunErrs      map[int64]error
+	reran          []int64
+	reranAll       []int64
+	approved       []int64
 }
 
 func (f *fakeClient) GetBranchHeadSHA(context.Context, string, string, string) (string, error) {

@@ -31,11 +31,20 @@ jobs:
     steps:
       - name: Validate release tag
         env:
+          GH_TOKEN: ${{ github.token }}
           REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           if [[ ! "${REF}" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             >&2 echo "invalid release tag: expected refs/tags/vX.Y.Z"
+            exit 1
+          fi
+          cmp="$(gh api "repos/${REPO}/compare/${SHA}...refs/heads/main" --jq '[.status, .merge_base_commit.sha] | @tsv')"
+          IFS=$'\t' read -r status merge_base <<<"${cmp}"
+          if [[ ( "${status}" != "identical" && "${status}" != "ahead" ) || "${merge_base}" != "${SHA}" ]]; then
+            >&2 printf 'release commit %s is not on %s main (status=%s, merge_base=%s)\n' "${SHA}" "${REPO}" "${status}" "${merge_base}"
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

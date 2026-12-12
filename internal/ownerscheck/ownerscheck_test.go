@@ -1341,3 +1341,20 @@ func TestSweepCachesOwnersTreeAndSkipsTransientFailClosed(t *testing.T) {
 		t.Fatalf("expected transient sweep error not to publish fail-closed check run, created=%+v updated=%+v", fcTrans.created, fcTrans.updated)
 	}
 }
+
+func TestFormatInlineCodeEscapesMarkdownAndControls(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{in: "pkg/net/dial.go", want: "`pkg/net/dial.go`"},
+		{in: "a`[click](https://evil.example)`", want: "`` a`[click](https://evil.example)` ``"},
+		{in: "a``b", want: "```a``b```"},
+		{in: "line1\n# heading\r\t\u202e", want: "`line1\\n# heading\\r\\t\\u202e`"},
+	}
+	for _, tc := range cases {
+		if got := formatInlineCode(tc.in); got != tc.want {
+			t.Errorf("formatInlineCode(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

@@ -26,12 +26,11 @@ Usage:
   hack/release.sh tag <vX.Y.Z> <commit-sha> [--repo <owner/repo>] [--remote <name>]
   hack/release.sh move-v1 <commit-sha> [--repo <owner/repo>] [--remote <name>]
   hack/release.sh bump-runner <vX.Y.Z> --runner-dir <path> [--repo <owner/repo>] [--sync-verify]
-  hack/release.sh purge-runner-runs [--runner-repo <owner/repo>]
+  hack/release.sh purge-runner-runs --runner-repo <owner/repo>
 
 Defaults:
   --repo         agent-substrate/github-automation
   --remote       upstream
-  --runner-repo  agent-substrate/automation-runner
 EOF
 }
 
@@ -299,13 +298,14 @@ cmd_bump_runner() {
 }
 
 cmd_purge_runner_runs() {
-  local runner_repo="agent-substrate/automation-runner"
+  local runner_repo=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --runner-repo) require_arg "$1" $#; runner_repo="$2"; shift 2 ;;
       *) die "unknown flag: $1" ;;
     esac
   done
+  [[ -n "${runner_repo}" ]] || die "--runner-repo is required"
   validate_repo "${runner_repo}"
   local head_sha count id
   head_sha="$(gh api "repos/${runner_repo}/git/ref/heads/main" --jq .object.sha)"

@@ -18,11 +18,11 @@ Reusable workflows live under `.github/workflows/`. Caller templates live under 
 - `release.yaml` runs only on `push` of tags matching `refs/tags/vX.Y.Z` (job-level `contents: write`, no cache) and publishes `github-automation-linux-amd64` with its `.sha256` file built with `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local go build -mod=readonly -trimpath -buildvcs=false`.
 - `automation-runner`'s `reconcile.yaml` and `sweep.yaml` pin `uses:` to a 40-character lowercase commit SHA together with `automation_repo`, `binary_tag`, `binary_sha256`, and `owners_app_id`.
 - Runtime jobs in `runner-reconcile.yaml` and `runner-sweep.yaml` download `github-automation-linux-amd64` over HTTPS into a fresh directory under `RUNNER_TEMP`, check it is a regular non-symlink file matching `binary_sha256` with `sha256sum -c`, and `chmod 0500` it before running `runner-config` or minting any App token.
-- `examples/caller-workflows/runner-verify.yaml` runs on pull requests and pushes to `automation-runner` `main`. It rejects duplicate YAML keys and unexpected files in `.github/workflows/`, checks that `reconcile.yaml` and `sweep.yaml` set top-level `permissions: {}`, share matching `automation_repo` (default `agent-substrate/github-automation`), SHA, `binary_tag`, `binary_sha256`, and `owners_app_id` pins, match the exact `refs/heads/main` and `github.run_attempt == 1` guard, resolves peeled `refs/tags/<binary_tag>` to the pinned SHA, verifies the published release asset against `binary_sha256`, rebuilds the pinned commit with the same Go version and flags to confirm `binary_sha256`, and runs `runner-config validate --file=repos.json`.
+- `examples/caller-workflows/runner-verify.yaml` runs on pull requests and pushes to `automation-runner` `main`. It rejects duplicate YAML keys and unexpected files in `.github/workflows/`, checks that `reconcile.yaml` and `sweep.yaml` declare only the expected `on:` triggers, set top-level `permissions: {}` with no job-level `permissions` and `secrets: inherit`, share matching `automation_repo` (default `agent-substrate/github-automation`), SHA, `binary_tag`, `binary_sha256`, and `owners_app_id` pins, match the exact `refs/heads/main` and `github.run_attempt == 1` guard, resolves peeled `refs/tags/<binary_tag>` to the pinned SHA, verifies the pinned commit is on `refs/heads/main`, verifies the published release asset against `binary_sha256`, rebuilds the pinned commit with the same Go version and flags to confirm `binary_sha256`, and runs `runner-config validate --file=repos.json`.
 
 ## Releasing And Upgrading
 
-`hack/release.sh` wraps the four steps below (defaulting to `--repo agent-substrate/github-automation`, `--remote upstream`, and `--runner-repo agent-substrate/automation-runner`).
+`hack/release.sh` wraps the four steps below (defaulting to `--repo agent-substrate/github-automation` and `--remote upstream`; `purge-runner-runs` requires `--runner-repo`).
 
 1. **Tag a release in `github-automation`.** After the pull request merges to `main`, push an annotated `vX.Y.Z` tag pointing to a commit on remote `main` (requires admin bypass on `protect-release-tags`), wait for `release.yaml`, confirm the release is immutable (`isImmutable: true`), and verify `github-automation-linux-amd64.sha256` against the GitHub Release asset digest:
 
@@ -51,7 +51,7 @@ Reusable workflows live under `.github/workflows/`. Caller templates live under 
 4. **Purge superseded `automation-runner` runs after security fixes or opt-outs.** Existing runs check `github.run_attempt == 1`, and deleting older completed runs removes any history predating a runner fix or adding a repository to `exclude`:
 
    ```bash
-   hack/release.sh purge-runner-runs
+   hack/release.sh purge-runner-runs --runner-repo agent-substrate/automation-runner
    ```
 
 5. **Roll back if needed.** For `automation-runner`, revert the bump pull request (or re-run `bump-runner` with the previous `vX.Y.Z`) and purge runs from the bad commit if it was a security regression. For target-repo callers, run `hack/release.sh move-v1 <previous-commit-sha>`.
