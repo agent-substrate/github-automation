@@ -173,10 +173,35 @@ func IsRootOnlyPath(filePath string) bool {
 	if err != nil {
 		return true
 	}
-	if slices.Contains(strings.Split(c, "/"), "OWNERS") {
+	if c == ".github" || strings.HasPrefix(c, ".github/") {
 		return true
 	}
-	return c == ".github" || strings.HasPrefix(c, ".github/")
+	if slices.Contains(strings.Split(c, "/"), "OWNERS") {
+		if isIgnoredOwnersDir(path.Dir(c)) {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// isIgnoredOwnersDir reports whether OWNERS files under cleaned directory dir are ignored.
+// Matches Prow's vendor/.*/.* rule (allowing top-level vendor/OWNERS while skipping third-party
+// modules under vendor/<subdir>/...) and skips all node_modules directories.
+func isIgnoredOwnersDir(dir string) bool {
+	if dir == "." || dir == "" {
+		return false
+	}
+	segs := strings.Split(dir, "/")
+	for i, seg := range segs {
+		if seg == "node_modules" {
+			return true
+		}
+		if seg == "vendor" && i+1 < len(segs) {
+			return true
+		}
+	}
+	return false
 }
 
 // RootApprovers returns a sorted copy of root OWNERS approvers (lowercase)
@@ -250,7 +275,9 @@ func AncestorOwnersPaths(paths []string) ([]string, error) {
 				seen["OWNERS"] = struct{}{}
 				break
 			}
-			seen[dir+"/OWNERS"] = struct{}{}
+			if !isIgnoredOwnersDir(dir) {
+				seen[dir+"/OWNERS"] = struct{}{}
+			}
 			dir = path.Dir(dir)
 		}
 	}
@@ -355,6 +382,9 @@ func LoadFromSHA(ctx context.Context, r RepoReader, owner, repo, sha string, cha
 			clean, err := CleanPath(entry.Path)
 			if err != nil {
 				return nil, fmt.Errorf("invalid OWNERS tree path %q at %s: %w", entry.Path, sha, err)
+			}
+			if isIgnoredOwnersDir(path.Dir(clean)) {
+				continue
 			}
 			if entry.Mode != "100644" {
 				return nil, fmt.Errorf("OWNERS entry %q at %s has mode %q, expected 100644", clean, sha, entry.Mode)
@@ -476,7 +506,14 @@ func LoadFromLocalDir(rootDir string) (*Tree, error) {
 			return err
 		}
 		if d.IsDir() {
-			if d.Name() == ".git" {
+			if d.Name() == ".git" || d.Name() == "node_modules" {
+				return filepath.SkipDir
+			}
+			rel, err := filepath.Rel(rootDir, p)
+			if err != nil {
+				return err
+			}
+			if isIgnoredOwnersDir(filepath.ToSlash(rel)) {
 				return filepath.SkipDir
 			}
 			return nil

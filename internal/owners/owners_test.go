@@ -357,12 +357,12 @@ func TestLoadFromBranchModeAndAncestorScoping(t *testing.T) {
 			entries: []gh.TreeEntry{
 				{Path: "OWNERS", Type: "blob", Mode: "100644"},
 				{Path: "pkg/net/OWNERS", Type: "blob", Mode: "100644"},
-				{Path: "vendor/broken/OWNERS", Type: "blob", Mode: "100644"},
+				{Path: "other/broken/OWNERS", Type: "blob", Mode: "100644"},
 			},
 			files: map[string][]byte{
-				"OWNERS":               []byte("approvers:\n  - root\n"),
-				"pkg/net/OWNERS":       []byte("approvers:\n  - netowner\n"),
-				"vendor/broken/OWNERS": []byte("unknown_field: [1, 2]\n"),
+				"OWNERS":              []byte("approvers:\n  - root\n"),
+				"pkg/net/OWNERS":      []byte("approvers:\n  - netowner\n"),
+				"other/broken/OWNERS": []byte("unknown_field: [1, 2]\n"),
 			},
 		}
 		_, tree, err := LoadFromBranch(context.Background(), r, "o", "r", "main", []string{"pkg/net/dial.go"})
@@ -375,8 +375,97 @@ func TestLoadFromBranchModeAndAncestorScoping(t *testing.T) {
 		if got, want := tree.ApproversForPath("pkg/net/dial.go"), []string{"netowner", "root"}; !slices.Equal(got, want) {
 			t.Errorf("expected approvers %v, got %v", want, got)
 		}
-		if _, _, err := LoadFromBranch(context.Background(), r, "o", "r", "main", []string{"vendor/broken/file.go"}); err == nil {
+		if _, _, err := LoadFromBranch(context.Background(), r, "o", "r", "main", []string{"other/broken/file.go"}); err == nil {
 			t.Fatal("expected error when ancestor OWNERS for changed path is invalid")
+		}
+	})
+
+	t.Run("ignores vendored OWNERS under vendor subdirs and node_modules while honoring vendor/OWNERS", func(t *testing.T) {
+		r := &fakeRepoReader{
+			sha: "abc",
+			entries: []gh.TreeEntry{
+				{Path: "OWNERS", Type: "blob", Mode: "100644"},
+				{Path: "vendor/OWNERS", Type: "blob", Mode: "100644"},
+				{Path: "vendor/k8s.io/client-go/OWNERS", Type: "blob", Mode: "100644"},
+				{Path: "vendor/k8s.io/symlink/OWNERS", Type: "blob", Mode: "120000"},
+				{Path: "tools/foo/vendor/dep/OWNERS", Type: "blob", Mode: "100644"},
+				{Path: "node_modules/OWNERS", Type: "blob", Mode: "100644"},
+				{Path: "web/node_modules/pkg/OWNERS", Type: "blob", Mode: "120000"},
+			},
+			files: map[string][]byte{
+				"OWNERS":                         []byte("approvers:\n  - root\n"),
+				"vendor/OWNERS":                  []byte("approvers:\n  - depowner\n"),
+				"vendor/k8s.io/client-go/OWNERS": []byte("approvers:\n  - upstream\nlabels:\n  - sig/api\n"),
+				"tools/foo/vendor/dep/OWNERS":    []byte("emeritus_approvers:\n  - old\n"),
+				"node_modules/OWNERS":            []byte("unknown_field: true\n"),
+			},
+		}
+		// full load skips vendor subdirs and node_modules (even invalid YAML or symlinks)
+		_, fullTree, err := LoadFromBranch(context.Background(), r, "o", "r", "main", nil)
+		if err != nil {
+			t.Fatalf("expected full load to ignore vendored OWNERS, got %v", err)
+		}
+		if want := []string{"OWNERS", "vendor/OWNERS"}; !slices.Equal(r.readPaths, want) {
+			t.Fatalf("expected readPaths %v, got %v", want, r.readPaths)
+		}
+		if fullTree.IsAnyMember("upstream") {
+			t.Fatal("vendored OWNERS member should not be loaded")
+		}
+		if got, want := fullTree.ApproversForPath("vendor/k8s.io/client-go/rest.go"), []string{"depowner", "root"}; !slices.Equal(got, want) {
+			t.Fatalf("expected vendor file to inherit vendor/OWNERS + root, got %v", got)
+		}
+		if got, want := fullTree.ApproversForPath("web/node_modules/pkg/index.js"), []string{"root"}; !slices.Equal(got, want) {
+			t.Fatalf("expected node_modules file to inherit root, got %v", got)
+		}
+
+		// changedPaths load skips vendored ancestor OWNERS
+		r.readPaths = nil
+		_, scopedTree, err := LoadFromBranch(context.Background(), r, "o", "r", "main", []string{
+			"vendor/k8s.io/client-go/rest.go",
+			"web/node_modules/pkg/index.js",
+		})
+		if err != nil {
+			t.Fatalf("expected scoped load to ignore vendored OWNERS, got %v", err)
+		}
+		if want := []string{"OWNERS", "vendor/OWNERS"}; !slices.Equal(r.readPaths, want) {
+			t.Fatalf("expected scoped readPaths %v, got %v", want, r.readPaths)
+		}
+		if got, want := scopedTree.ApproversForPath("vendor/k8s.io/client-go/OWNERS"), []string{"depowner", "root"}; !slices.Equal(got, want) {
+			t.Fatalf("expected vendored OWNERS file edit not to force root-only escalation, got %v", got)
+		}
+
+		// root escalation still protects active OWNERS and .github/**
+		if !IsRootOnlyPath("vendor/OWNERS") {
+			t.Error("expected active vendor/OWNERS to remain root-only")
+		}
+		if !IsRootOnlyPath(".github/vendor/pkg/OWNERS") {
+			t.Error("expected .github/** path to remain root-only")
+		}
+		if IsRootOnlyPath("vendor/k8s.io/client-go/OWNERS") || IsRootOnlyPath("web/node_modules/pkg/OWNERS") {
+			t.Error("expected ignored vendored OWNERS path not to be root-only")
+		}
+
+		// LoadFromLocalDir applies the same vendor/<subdir> and node_modules skips
+		dir := t.TempDir()
+		write := func(rel, body string) {
+			p := filepath.Join(dir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write("OWNERS", "approvers:\n  - root\n")
+		write("vendor/OWNERS", "approvers:\n  - depowner\n")
+		write("vendor/k8s.io/OWNERS", "unknown_field: true\n")
+		write("node_modules/pkg/OWNERS", "unknown_field: true\n")
+		localTree, err := LoadFromLocalDir(dir)
+		if err != nil {
+			t.Fatalf("LoadFromLocalDir should skip vendored OWNERS, got %v", err)
+		}
+		if got, want := localTree.ApproversForPath("vendor/k8s.io/file.go"), []string{"depowner", "root"}; !slices.Equal(got, want) {
+			t.Fatalf("unexpected local approvers %v, want %v", got, want)
 		}
 	})
 

@@ -25,7 +25,8 @@ options:
 
 - Eligible approvers for a file are the union of `approvers` from its directory walking up to root, stopping at the first `OWNERS` file with `options.no_parent_owners: true`.
 - `options.no_parent_owners: true` requires at least one entry in that file's `approvers`. With a sole approver, that user's own pull requests cannot be approved (including by root approvers on non-root-only files).
-- Any path with an `OWNERS` segment at any depth, `.github`, and any path under `.github/` always require a root `OWNERS` approver.
+- Any path with an active `OWNERS` segment at any depth, `.github`, and any path under `.github/` always require a root `OWNERS` approver.
+- Vendored `OWNERS` files inside `vendor/<subdir>/...` (matching Prow's `vendor/.*/.*`, while still honoring a top-level `vendor/OWNERS`) and anywhere under `node_modules/` are ignored by the `OWNERS` loader and inherit enclosing directory ownership.
 - Non-canonical paths (empty, NUL byte, backslash, leading or trailing slash, or empty, `.`, or `..` segments) fail closed.
 - Pull requests with zero changed files still require a root `OWNERS` approver.
 - Renames require coverage for both `filename` and `previous_filename`.
