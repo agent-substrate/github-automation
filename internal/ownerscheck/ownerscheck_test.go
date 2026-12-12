@@ -1340,6 +1340,130 @@ func TestSweepCachesOwnersTreeAndSkipsTransientFailClosed(t *testing.T) {
 	if len(fcTrans.created) != 0 || len(fcTrans.updated) != 0 {
 		t.Fatalf("expected transient sweep error not to publish fail-closed check run, created=%+v updated=%+v", fcTrans.created, fcTrans.updated)
 	}
+
+	// incremental sweep (since > 0) anchors freshness at listStartedAt so cached baseSHA cannot overwrite a newer queued revocation
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	nowCalls := 0
+	fcInc := baseFixture()
+	fcInc.openPRs = []gh.OpenPullRequestSummary{
+		{Number: 1, HeadRefOID: "sha1", BaseRefName: "main"},
+		{Number: 2, HeadRefOID: "sha2", BaseRefName: "main"},
+	}
+	fcInc.openBySHA["sha1"] = []int{1}
+	fcInc.openBySHA["sha2"] = []int{2}
+	fcInc.prs[1] = fc.prs[1]
+	fcInc.prs[2] = fc.prs[2]
+	fcInc.files[1] = fc.files[1]
+	fcInc.files[2] = fc.files[2]
+	fcInc.reviews[1] = fc.reviews[1]
+	fcInc.reviews[2] = fc.reviews[2]
+	fcInc.checkRuns = map[string][]gh.CheckRun{
+		"sha2": {{
+			ID:        20,
+			Name:      DefaultCheckName,
+			Status:    "queued",
+			StartedAt: t0.Add(2 * time.Second),
+			Output:    gh.CheckRunOutput{Title: "Waiting for OWNERS approval", Summary: "revoked"},
+			App: &struct {
+				ID   int64  `json:"id"`
+				Slug string `json:"slug"`
+			}{ID: 777, Slug: "substrate-owners-bot"},
+		}},
+	}
+	incRes, err := RunSweep(context.Background(), fcInc, Options{
+		Owner: "o", Repo: "r", OwnersAppID: 777,
+		nowFn: func() time.Time {
+			nowCalls++
+			return t0.Add(time.Duration(nowCalls-1) * 5 * time.Second)
+		},
+	}, 45*time.Minute)
+	if err != nil || len(incRes) != 2 {
+		t.Fatalf("unexpected incremental sweep result: res=%+v err=%v", incRes, err)
+	}
+	if !incRes[0].Published || incRes[1].Published || len(fcInc.created) != 1 || fcInc.created[0].HeadSHA != "sha1" {
+		t.Fatalf("expected incremental sweep to skip newer queued sha2, res=%+v created=%+v", incRes, fcInc.created)
+	}
+
+	// sweep dedup ignores base-branch SHA drift in the summary heading when the decision is unchanged
+	fcBaseMove := baseFixture()
+	fcBaseMove.branchSHAs["main"] = "newbase222222"
+	fcBaseMove.owners["newbase222222"] = fcBaseMove.owners["livebase111"]
+	fcBaseMove.openPRs = []gh.OpenPullRequestSummary{{Number: 1, HeadRefOID: "sha1", BaseRefName: "main"}}
+	fcBaseMove.prs[1] = fc.prs[1]
+	fcBaseMove.files[1] = fc.files[1]
+	fcBaseMove.reviews[1] = fc.reviews[1]
+	fcBaseMove.checkRuns = map[string][]gh.CheckRun{
+		"sha1": {{
+			ID:         30,
+			Name:       DefaultCheckName,
+			Status:     "completed",
+			Conclusion: "success",
+			StartedAt:  t0.Add(-time.Minute),
+			Output:     gh.CheckRunOutput{Title: fc.created[0].Output.Title, Summary: fc.created[0].Output.Summary},
+			App: &struct {
+				ID   int64  `json:"id"`
+				Slug string `json:"slug"`
+			}{ID: 777, Slug: "substrate-owners-bot"},
+		}},
+	}
+	bmRes, err := RunSweep(context.Background(), fcBaseMove, Options{
+		Owner: "o", Repo: "r", OwnersAppID: 777,
+		nowFn: func() time.Time { return t0 },
+	}, 0)
+	if err != nil || len(bmRes) != 1 || bmRes[0].Published || len(fcBaseMove.created) != 0 {
+		t.Fatalf("expected sweep dedup to skip when only BaseSHA moved, res=%+v created=%+v err=%v", bmRes, fcBaseMove.created, err)
+	}
+}
+
+func TestFailClosedSummaryEscapesMarkdown(t *testing.T) {
+	fc := baseFixture()
+	fc.prs[1] = &gh.PullRequest{
+		Number: 1, State: "open", User: gh.User{ID: 10, Login: "author"},
+		Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "head1"},
+		Commits: 1, ChangedFiles: 1,
+	}
+	fc.files[1] = []gh.PullRequestFile{{Filename: `a\[click](https://evil.example)`}}
+	if _, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 1}); err == nil {
+		t.Fatal("expected invalid backslash filename to fail closed")
+	}
+	if len(fc.updated) != 1 {
+		t.Fatalf("expected fail-closed check run update, got %+v", fc.updated)
+	}
+	summary := fc.updated[0].Output.Summary
+	if !strings.Contains(summary, "Failed to evaluate OWNERS: `") || !strings.HasSuffix(summary, docsGuideFooter) {
+		t.Fatalf("expected fail-closed error wrapped in inline code with docs footer, got:\n%s", summary)
+	}
+}
+
+func TestStripSummaryBaseSHA(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "strips normal base SHA",
+			in:   "### PR #1 (`main` @ `abc123def456`, head `fedcba987654`)\n\n- Status: ok\n",
+			want: "### PR #1 (`main`, head `fedcba987654`)\n\n- Status: ok\n",
+		},
+		{
+			name: "shared backtick does not panic",
+			in:   "### PR #9 (x @ `, head `z)",
+			want: "### PR #9 (x @ `, head `z)",
+		},
+		{
+			name: "empty SHA does not strip",
+			in:   "### PR #9 (x @ ``, head `z`)",
+			want: "### PR #9 (x @ ``, head `z`)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stripSummaryBaseSHA(tc.in); got != tc.want {
+				t.Errorf("stripSummaryBaseSHA(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestFormatInlineCodeEscapesMarkdownAndControls(t *testing.T) {

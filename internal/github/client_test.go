@@ -16,15 +16,18 @@ package github
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -535,15 +538,28 @@ func TestClientHardening(t *testing.T) {
 			})
 		}
 
-		// LatestHeadRefForcePushedAt uses the same fail-closed timeline decoder for HeadRefForcePushedEvent
+		// ListHeadRefForcePushes paginates HeadRefForcePushedEvent with beforeCommit OIDs and fails closed
+		fpPage := 0
 		srvFP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[{"__typename":"HeadRefForcePushedEvent","createdAt":"2026-12-09T02:00:00Z"}]}}}}}`))
+			fpPage++
+			if fpPage == 1 {
+				_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"timelineItems":{"pageInfo":{"hasNextPage":true,"endCursor":"c1"},"nodes":[{"__typename":"HeadRefForcePushedEvent","createdAt":"2026-12-09T01:00:00Z","beforeCommit":{"oid":"deadbeef"}}]}}}}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[{"__typename":"HeadRefForcePushedEvent","createdAt":"2026-12-09T02:00:00Z","beforeCommit":null}]}}}}}`))
 		}))
 		defer srvFP.Close()
 		cFP := NewClient("tok", WithGraphQLURL(srvFP.URL))
-		gotFP, err := cFP.LatestHeadRefForcePushedAt(context.Background(), "o", "r", 7)
-		if err != nil || !gotFP.Equal(wantTS) {
-			t.Fatalf("LatestHeadRefForcePushedAt got (%v, %v), want (%v, nil)", gotFP, err, wantTS)
+		gotFP, err := cFP.ListHeadRefForcePushes(context.Background(), "o", "r", 7)
+		if err != nil || len(gotFP) != 2 || gotFP[0].BeforeCommitOID != "deadbeef" || !gotFP[1].CreatedAt.Equal(wantTS) || gotFP[1].BeforeCommitOID != "" {
+			t.Fatalf("ListHeadRefForcePushes got (%+v, %v)", gotFP, err)
+		}
+		srvBadFP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[{"__typename":"LabeledEvent","createdAt":"2026-12-09T02:00:00Z"}]}}}}}`))
+		}))
+		defer srvBadFP.Close()
+		if _, err := NewClient("tok", WithGraphQLURL(srvBadFP.URL)).ListHeadRefForcePushes(context.Background(), "o", "r", 7); err == nil {
+			t.Fatal("expected ListHeadRefForcePushes to fail closed on unexpected node typename")
 		}
 	})
 
@@ -628,6 +644,26 @@ func TestClientHardening(t *testing.T) {
 		}
 		if IsTransientError(&GraphQLError{Types: []string{"FORBIDDEN"}, Messages: []string{"denied"}}) {
 			t.Fatal("GraphQL FORBIDDEN must not be classified transient")
+		}
+		for _, nonTransient := range []error{
+			&url.Error{Op: "Get", URL: "https://api.github.com", Err: fmt.Errorf("%w from https://api.github.com to https://evil.example", errCrossOriginRedirect)},
+			&url.Error{Op: "Get", URL: "https://api.github.com", Err: x509.UnknownAuthorityError{}},
+			&url.Error{Op: "Get", URL: "https://api.github.com", Err: context.Canceled},
+			&url.Error{Op: "Get", URL: "https://api.github.com", Err: &net.DNSError{IsNotFound: true}},
+		} {
+			if IsTransientError(nonTransient) {
+				t.Errorf("expected %v not to be classified transient", nonTransient)
+			}
+		}
+		for _, transient := range []error{
+			&url.Error{Op: "Get", URL: "https://api.github.com", Err: context.DeadlineExceeded},
+			&url.Error{Op: "Get", URL: "https://api.github.com", Err: &net.OpError{Op: "read", Err: syscall.ECONNRESET}},
+			&url.Error{Op: "Get", URL: "https://api.github.com", Err: &net.DNSError{IsTimeout: true}},
+			&url.Error{Op: "Get", URL: "https://api.github.com", Err: &net.DNSError{IsTemporary: true}},
+		} {
+			if !IsTransientError(transient) {
+				t.Errorf("expected %v to be classified transient", transient)
+			}
 		}
 
 		transportCalls := 0

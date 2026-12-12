@@ -176,18 +176,18 @@ func IsRootOnlyPath(filePath string) bool {
 	if c == ".github" || strings.HasPrefix(c, ".github/") {
 		return true
 	}
-	if slices.Contains(strings.Split(c, "/"), "OWNERS") {
-		if isIgnoredOwnersDir(path.Dir(c)) {
-			return false
+	segs := strings.Split(c, "/")
+	for i, seg := range segs {
+		if seg == "OWNERS" && !isIgnoredOwnersDir(strings.Join(segs[:i], "/")) {
+			return true
 		}
-		return true
 	}
 	return false
 }
 
 // isIgnoredOwnersDir reports whether OWNERS files under cleaned directory dir are ignored.
-// Matches Prow's vendor/.*/.* rule (allowing top-level vendor/OWNERS while skipping third-party
-// modules under vendor/<subdir>/...) and skips all node_modules directories.
+// Skips OWNERS files inside vendor/<subdir>/... at any depth (while honoring vendor/OWNERS
+// and <dir>/vendor/OWNERS) and anywhere under node_modules/.
 func isIgnoredOwnersDir(dir string) bool {
 	if dir == "." || dir == "" {
 		return false
@@ -506,14 +506,14 @@ func LoadFromLocalDir(rootDir string) (*Tree, error) {
 			return err
 		}
 		if d.IsDir() {
-			if d.Name() == ".git" || d.Name() == "node_modules" {
-				return filepath.SkipDir
-			}
 			rel, err := filepath.Rel(rootDir, p)
 			if err != nil {
 				return err
 			}
-			if isIgnoredOwnersDir(filepath.ToSlash(rel)) {
+			if rel == "." {
+				return nil
+			}
+			if d.Name() == ".git" || isIgnoredOwnersDir(filepath.ToSlash(rel)) {
 				return filepath.SkipDir
 			}
 			return nil

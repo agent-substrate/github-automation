@@ -92,6 +92,8 @@ jobs:
           seen = None
           for name, (rel_wf, want_triggers) in expected.items():
               doc = load_strict(wf_dir / name)
+              if True in doc and "on" in doc:
+                  sys.exit(f"{name}: duplicate 'on' trigger key (both unquoted on: and quoted \"on\":)")
               on_cfg = doc.get(True, doc.get("on"))
               if not isinstance(on_cfg, dict) or set(on_cfg.keys()) != want_triggers:
                   sys.exit(f"{name}: on triggers {sorted(on_cfg.keys()) if isinstance(on_cfg, dict) else on_cfg!r} must equal {sorted(want_triggers)}")

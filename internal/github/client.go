@@ -30,6 +30,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -258,7 +259,7 @@ func IsNotFound(err error) bool {
 
 // IsTransientError reports whether err looks like a temporary transport, 5xx, or rate-limit failure
 func IsTransientError(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errCrossOriginRedirect) {
 		return false
 	}
 	var apiErr *APIError
@@ -290,8 +291,15 @@ func IsTransientError(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ETIMEDOUT) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return dnsErr.Temporary() || dnsErr.Timeout()
+	}
 	var netErr net.Error
-	return errors.As(err, &netErr)
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func (c *Client) newRequest(ctx context.Context, method, rawURL string, body io.Reader, accept string) (*http.Request, error) {
@@ -694,6 +702,12 @@ type Comparison struct {
 	Commits      []Commit `json:"commits"`
 }
 
+// HeadRefForcePush represents a head_ref_force_pushed timeline event on a PR
+type HeadRefForcePush struct {
+	CreatedAt       time.Time
+	BeforeCommitOID string
+}
+
 // MergeQueueEntry represents an entry from GraphQL repository.mergeQueue.entries
 type MergeQueueEntry struct {
 	Position      int
@@ -944,30 +958,20 @@ func (c *Client) ListPullRequestReviews(ctx context.Context, owner, repo string,
 // LatestBaseRefChangedAt returns the timestamp of the latest base_ref_changed
 // timeline event on a PR, or the zero time if none exists.
 func (c *Client) LatestBaseRefChangedAt(ctx context.Context, owner, repo string, number int) (time.Time, error) {
-	return c.latestTimelineEventAt(ctx, owner, repo, number, "BASE_REF_CHANGED_EVENT", "BaseRefChangedEvent", "base_ref_changed")
-}
-
-// LatestHeadRefForcePushedAt returns the timestamp of the latest head_ref_force_pushed
-// timeline event on a PR, or the zero time if none exists.
-func (c *Client) LatestHeadRefForcePushedAt(ctx context.Context, owner, repo string, number int) (time.Time, error) {
-	return c.latestTimelineEventAt(ctx, owner, repo, number, "HEAD_REF_FORCE_PUSHED_EVENT", "HeadRefForcePushedEvent", "head_ref_force_pushed")
-}
-
-func (c *Client) latestTimelineEventAt(ctx context.Context, owner, repo string, number int, itemType, wantTypeName, label string) (time.Time, error) {
-	q := fmt.Sprintf(`query($owner: String!, $repo: String!, $number: Int!) {
+	const q = `query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
-      timelineItems(itemTypes: [%s], last: 1) {
+      timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 1) {
         nodes {
           __typename
-          ... on %s {
+          ... on BaseRefChangedEvent {
             createdAt
           }
         }
       }
     }
   }
-}`, itemType, wantTypeName)
+}`
 	type timelineNode struct {
 		TypeName  string `json:"__typename"`
 		CreatedAt string `json:"createdAt"`
@@ -1002,23 +1006,123 @@ func (c *Client) latestTimelineEventAt(ctx context.Context, owner, repo string, 
 		return time.Time{}, nil
 	}
 	if len(items.Nodes) > 1 {
-		return time.Time{}, fmt.Errorf("PR #%d returned %d %s nodes for last: 1; failing closed", number, len(items.Nodes), label)
+		return time.Time{}, fmt.Errorf("PR #%d returned %d base_ref_changed nodes for last: 1; failing closed", number, len(items.Nodes))
 	}
 	node := items.Nodes[0]
 	if node == nil {
-		return time.Time{}, fmt.Errorf("PR #%d returned null %s node; failing closed", number, label)
+		return time.Time{}, fmt.Errorf("PR #%d returned null base_ref_changed node; failing closed", number)
 	}
-	if node.TypeName != wantTypeName {
+	if node.TypeName != "BaseRefChangedEvent" {
 		return time.Time{}, fmt.Errorf("PR #%d returned unexpected timeline node type %q; failing closed", number, node.TypeName)
 	}
 	if node.CreatedAt == "" {
-		return time.Time{}, fmt.Errorf("PR #%d %s timeline event is missing createdAt; failing closed", number, label)
+		return time.Time{}, fmt.Errorf("PR #%d base_ref_changed timeline event is missing createdAt; failing closed", number)
 	}
 	ts, err := time.Parse(time.RFC3339, node.CreatedAt)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("PR #%d invalid %s createdAt %q: %w", number, label, node.CreatedAt, err)
+		return time.Time{}, fmt.Errorf("PR #%d invalid base_ref_changed createdAt %q: %w", number, node.CreatedAt, err)
 	}
 	return ts, nil
+}
+
+// ListHeadRefForcePushes returns all head_ref_force_pushed timeline events on a PR.
+// Fails closed on missing/null nodes, unexpected types, invalid timestamps, or pagination overflow.
+func (c *Client) ListHeadRefForcePushes(ctx context.Context, owner, repo string, number int) ([]HeadRefForcePush, error) {
+	const q = `query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT], first: 100, after: $cursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          __typename
+          ... on HeadRefForcePushedEvent {
+            createdAt
+            beforeCommit {
+              oid
+            }
+          }
+        }
+      }
+    }
+  }
+}`
+	type fpNode struct {
+		TypeName     string `json:"__typename"`
+		CreatedAt    string `json:"createdAt"`
+		BeforeCommit *struct {
+			OID string `json:"oid"`
+		} `json:"beforeCommit"`
+	}
+	var (
+		out    []HeadRefForcePush
+		cursor string
+	)
+	for page := 0; page < 20; page++ {
+		vars := map[string]any{"owner": owner, "repo": repo, "number": number}
+		if cursor != "" {
+			vars["cursor"] = cursor
+		}
+		var resp struct {
+			Repository *struct {
+				PullRequest *struct {
+					TimelineItems *struct {
+						PageInfo struct {
+							HasNextPage bool   `json:"hasNextPage"`
+							EndCursor   string `json:"endCursor"`
+						} `json:"pageInfo"`
+						Nodes []*fpNode `json:"nodes"`
+					} `json:"timelineItems"`
+				} `json:"pullRequest"`
+			} `json:"repository"`
+		}
+		if err := c.GraphQLQuery(ctx, q, vars, &resp); err != nil {
+			return nil, fmt.Errorf("failed to query force-push timeline items: %w", err)
+		}
+		if resp.Repository == nil {
+			return nil, fmt.Errorf("repository %s/%s not found", owner, repo)
+		}
+		if resp.Repository.PullRequest == nil {
+			return nil, fmt.Errorf("PR #%d not found", number)
+		}
+		items := resp.Repository.PullRequest.TimelineItems
+		if items == nil {
+			return nil, fmt.Errorf("PR #%d timelineItems missing; failing closed", number)
+		}
+		if items.Nodes == nil {
+			return nil, fmt.Errorf("PR #%d timelineItems nodes missing; failing closed", number)
+		}
+		for _, node := range items.Nodes {
+			if node == nil {
+				return nil, fmt.Errorf("PR #%d returned null head_ref_force_pushed node; failing closed", number)
+			}
+			if node.TypeName != "HeadRefForcePushedEvent" {
+				return nil, fmt.Errorf("PR #%d returned unexpected timeline node type %q; failing closed", number, node.TypeName)
+			}
+			if node.CreatedAt == "" {
+				return nil, fmt.Errorf("PR #%d head_ref_force_pushed timeline event is missing createdAt; failing closed", number)
+			}
+			ts, err := time.Parse(time.RFC3339, node.CreatedAt)
+			if err != nil {
+				return nil, fmt.Errorf("PR #%d invalid head_ref_force_pushed createdAt %q: %w", number, node.CreatedAt, err)
+			}
+			ev := HeadRefForcePush{CreatedAt: ts}
+			if node.BeforeCommit != nil {
+				ev.BeforeCommitOID = node.BeforeCommit.OID
+			}
+			out = append(out, ev)
+		}
+		if !items.PageInfo.HasNextPage {
+			return out, nil
+		}
+		if items.PageInfo.EndCursor == "" {
+			return nil, fmt.Errorf("PR #%d head_ref_force_pushed pagination missing endCursor; failing closed", number)
+		}
+		cursor = items.PageInfo.EndCursor
+	}
+	return nil, fmt.Errorf("PR #%d head_ref_force_pushed timeline exceeded 20 pages; failing closed", number)
 }
 
 // CreateCheckRun publishes a Check Run on req.HeadSHA, retrying transient 429/5xx responses

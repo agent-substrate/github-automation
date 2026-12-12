@@ -16,7 +16,7 @@ For exact parsing rules and edge cases, see [pr-gate](pr-gate.md), [owners](owne
 
 ## Reviewing And Running Commands (Reviewers)
 
-Anyone listed under `reviewers` or `approvers` in any `OWNERS` file on the repository's default branch (usually `main`) can use slash commands in pull request comments. Put each command alone on its own line (case-insensitive), outside fenced code blocks, HTML comments, and blockquotes (`>`). Lines with trailing text are ignored.
+Anyone listed under `reviewers` or `approvers` in any `OWNERS` file on the repository's default branch (usually `main`) with public organization membership or direct collaborator access can use slash commands in pull request comments. Put each command alone on its own line (case-insensitive), outside fenced code blocks, HTML comments, and blockquotes (`>`). Lines with trailing text are ignored.
 
 | Command | Effect | Notes |
 |---|---|---|
@@ -29,7 +29,7 @@ Listing someone in `reviewers` grants these commands and the `release-*` cherry-
 ## Approving, Holding, And Special Cases (Approvers)
 
 - **Approve with GitHub's native Review UI.** Submit an **Approve** review (there is no `/approve` or `/lgtm` slash command). Every changed file (both old and new paths on renames) must be covered by an eligible handle from `approvers` in the directory's `OWNERS` chain on the live target branch.
-- **Root approval paths.** Changes to any file with an `OWNERS` path segment, `.github`, or anything under `.github/` always require a root `OWNERS` approver.
+- **Root approval paths.** Changes to any file with an active `OWNERS` path segment, `.github`, or anything under `.github/` always require a root `OWNERS` approver.
 - **No self-approval.** You cannot approve your own pull request.
 - **Withdrawing approval.** Submit **Request changes** or dismiss your own approving review to remove your approval. There is no cross-approver veto: a **Request changes** review only withdraws that reviewer's own approval. Comment-only reviews do not change approval state.
 - **Holding a pull request.** Add the `DO NOT MERGE` label (there is no `/hold` slash command). Holding blocks `owners` and removes the pull request from the merge queue. If you need to pull a change out of the queue immediately without waiting for the bot, also click GitHub's **Remove from queue** button.

@@ -26,7 +26,7 @@ options:
 - Eligible approvers for a file are the union of `approvers` from its directory walking up to root, stopping at the first `OWNERS` file with `options.no_parent_owners: true`.
 - `options.no_parent_owners: true` requires at least one entry in that file's `approvers`. With a sole approver, that user's own pull requests cannot be approved (including by root approvers on non-root-only files).
 - Any path with an active `OWNERS` segment at any depth, `.github`, and any path under `.github/` always require a root `OWNERS` approver.
-- Vendored `OWNERS` files inside `vendor/<subdir>/...` (matching Prow's `vendor/.*/.*`, while still honoring a top-level `vendor/OWNERS`) and anywhere under `node_modules/` are ignored by the `OWNERS` loader and inherit enclosing directory ownership.
+- Vendored `OWNERS` files inside `vendor/<subdir>/...` at any depth (while still honoring `vendor/OWNERS` and `<dir>/vendor/OWNERS`) and anywhere under `node_modules/` are ignored by the `OWNERS` loader (including any `no_parent_owners` option in those files) and inherit enclosing directory ownership.
 - Non-canonical paths (empty, NUL byte, backslash, leading or trailing slash, or empty, `.`, or `..` segments) fail closed.
 - Pull requests with zero changed files still require a root `OWNERS` approver.
 - Renames require coverage for both `filename` and `previous_filename`.
@@ -38,7 +38,7 @@ options:
 - Pull-request evaluations load `OWNERS` from the live tip of `refs/heads/<base_ref>`, not from the pull request head or stale `pr.base.sha`.
 - Reviews are sorted by `submitted_at` (tie-broken by numeric review ID). Only `APPROVED`, `CHANGES_REQUESTED`, and `DISMISSED` affect a reviewer's latest decision; comment-only reviews are ignored.
 - Each reviewer's latest decision must be `APPROVED`. A later `CHANGES_REQUESTED` or `DISMISSED` from the same reviewer withdraws their approval, and there is no cross-approver `CHANGES_REQUESTED` veto.
-- Organization membership and repository `author_association` are not required; any listed non-bot GitHub account matches.
+- `OWNERS` evaluation itself does not require organization membership or a specific repository `author_association`, so any listed non-bot GitHub account matches. To limit workflow spam on public repositories, the example `owners-review-trigger.yaml` fast-path filter restricts submitted reviews to `OWNER`, `MEMBER` (which requires public organization membership), and `COLLABORATOR`. Review dismissals always trigger immediately, and scheduled sweeps still reconcile reviews from private organization members and external `OWNERS` approvers.
 - Bot reviews (`user.type == "Bot"` or login ending in `[bot]`) are ignored.
 - Authors are not implicitly approved. Self-approval blocks `review.user.id == pr.user.id` only, matching Kubernetes Prow `/lgtm` and default GitHub `CODEOWNERS`.
 - `review.commit_id` must match `pr.head.sha`.
@@ -53,7 +53,7 @@ options:
 - Unqueued `merge_group_head` values (neither in `repository.mergeQueue(branch).entries` nor a direct single-segment ref under `refs/heads/gh-readonly-queue/<base>/`) and unmanaged base branches are skipped without publishing a Check Run.
 - When multiple open pull requests on managed base branches share one `head_sha`, all of them are evaluated together and approval is grouped per base branch. Each matched base branch needs at least one approved, unheld pull request and no held pull request on that SHA.
 - On `synchronize`, the CLI also re-evaluates `event.before` when invoked directly with a `pull_request` event payload; `nudge.yaml` instead sends a separate `reconcile` dispatch for `event.before`.
-- Sweep mode (`--sweep`) requires `--owners-app-id > 0` unless `--dry-run` is true and rejects negative `--since`. It skips publishing while an active evaluation (`in_progress`, `pending`, `waiting`, `requested`, or `queued` titled `"Evaluating OWNERS"`) has a non-zero `started_at` less than 10 minutes old, skips when the latest check run's `started_at` or `completed_at` is newer than the evaluation start (anchored before listing open pull requests when `--since=0s`), and skips unchanged `status`, `conclusion`, `title`, and `summary`.
+- Sweep mode (`--sweep`) requires `--owners-app-id > 0` unless `--dry-run` is true and rejects negative `--since`. It skips publishing while an active evaluation (`in_progress`, `pending`, `waiting`, `requested`, or `queued` titled `"Evaluating OWNERS"`) has a non-zero `started_at` less than 10 minutes old, skips when the latest check run's `started_at` or `completed_at` is newer than the sweep start (anchored before listing open pull requests because base-branch heads are cached across the sweep), skips fail-closed writes on transient API or transport errors, and skips unchanged `status`, `conclusion`, `title`, and `summary` (ignoring base-branch SHA drift in the PR section heading).
 
 ## Merge Group Verification
 

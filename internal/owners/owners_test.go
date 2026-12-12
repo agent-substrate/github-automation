@@ -434,19 +434,35 @@ func TestLoadFromBranchModeAndAncestorScoping(t *testing.T) {
 			t.Fatalf("expected vendored OWNERS file edit not to force root-only escalation, got %v", got)
 		}
 
-		// root escalation still protects active OWNERS and .github/**
-		if !IsRootOnlyPath("vendor/OWNERS") {
-			t.Error("expected active vendor/OWNERS to remain root-only")
+		// root escalation still protects active OWNERS (including as a directory segment) and .github/**
+		for _, rootOnly := range []string{
+			"vendor/OWNERS",
+			"vendor/OWNERS/foo",
+			"pkg/vendor/OWNERS",
+			"pkg/vendor/OWNERS/foo",
+			"pkg/OWNERS/node_modules/x",
+			"OWNERS/vendor/foo/x",
+			".github/vendor/pkg/OWNERS",
+		} {
+			if !IsRootOnlyPath(rootOnly) {
+				t.Errorf("expected %q to remain root-only", rootOnly)
+			}
 		}
-		if !IsRootOnlyPath(".github/vendor/pkg/OWNERS") {
-			t.Error("expected .github/** path to remain root-only")
-		}
-		if IsRootOnlyPath("vendor/k8s.io/client-go/OWNERS") || IsRootOnlyPath("web/node_modules/pkg/OWNERS") {
-			t.Error("expected ignored vendored OWNERS path not to be root-only")
+		for _, notRootOnly := range []string{
+			"vendor/k8s.io/client-go/OWNERS",
+			"vendor/k8s.io/OWNERS/sub/file.go",
+			"pkg/vendor/dep/OWNERS",
+			"web/node_modules/pkg/OWNERS",
+			"node_modules/OWNERS",
+		} {
+			if IsRootOnlyPath(notRootOnly) {
+				t.Errorf("expected ignored vendored OWNERS path %q not to be root-only", notRootOnly)
+			}
 		}
 
 		// LoadFromLocalDir applies the same vendor/<subdir> and node_modules skips
-		dir := t.TempDir()
+		// and does not skip when rootDir itself is named node_modules
+		dir := filepath.Join(t.TempDir(), "node_modules")
 		write := func(rel, body string) {
 			p := filepath.Join(dir, filepath.FromSlash(rel))
 			if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {

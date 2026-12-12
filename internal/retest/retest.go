@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,7 +44,7 @@ var DefaultExcludedWorkflows = []string{
 type Client interface {
 	owners.RepoReader
 	GetPullRequest(ctx context.Context, owner, repo string, number int) (*gh.PullRequest, error)
-	LatestHeadRefForcePushedAt(ctx context.Context, owner, repo string, number int) (time.Time, error)
+	ListHeadRefForcePushes(ctx context.Context, owner, repo string, number int) ([]gh.HeadRefForcePush, error)
 	ListWorkflowRunsForHeadSHA(ctx context.Context, owner, repo, headSHA string) ([]gh.WorkflowRun, error)
 	RerunFailedJobs(ctx context.Context, owner, repo string, runID int64) error
 	RerunWorkflowRun(ctx context.Context, owner, repo string, runID int64) error
@@ -178,36 +179,65 @@ func Run(ctx context.Context, client Client, opts Options) (*Result, error) {
 			errs = append(errs, errors.New("PR created_at is required for /ok-to-test"))
 		} else {
 			res.Authorized = true
-			lastForcePush, fpErr := client.LatestHeadRefForcePushedAt(ctx, opts.Owner, opts.Repo, pr.Number)
+			forcePushes, fpErr := client.ListHeadRefForcePushes(ctx, opts.Owner, opts.Repo, pr.Number)
+			lastForcePush := latestForcePushAt(forcePushes)
 			if fpErr != nil {
 				errs = append(errs, fmt.Errorf("failed to check force-push history for PR #%d: %w", pr.Number, fpErr))
 			} else if !lastForcePush.IsZero() && !lastForcePush.Before(opts.CommentCreatedAt) {
 				res.SkippedCause = "PR head was force-pushed at or after /ok-to-test comment"
+			} else if hasForcePushedBeforeCommit(forcePushes, pr.Head.SHA) {
+				res.SkippedCause = "PR head SHA matches a previously force-pushed commit"
 			} else {
 				runs, err := loadRuns()
 				if err != nil {
 					errs = append(errs, err)
 				} else {
-					var toApprove []int64
+					postCommentPRRun := false
+					latestByEventWorkflow := make(map[string]gh.WorkflowRun)
 					for _, run := range runs {
-						if run.ID == opts.CurrentRunID || !isAwaitingApproval(run) {
+						if run.ID == opts.CurrentRunID {
 							continue
 						}
 						if run.Event != "pull_request" && run.Event != "pull_request_review" {
 							continue
 						}
-						if !matchesPRHead(run, pr, run.Event == "pull_request") {
+						if !matchesPRHead(run, pr) {
 							continue
 						}
-						if run.CreatedAt.IsZero() || run.CreatedAt.After(opts.CommentCreatedAt) || run.CreatedAt.Before(pr.CreatedAt) {
-							continue
+						if run.Event == "pull_request" && !run.CreatedAt.IsZero() && run.CreatedAt.After(opts.CommentCreatedAt) {
+							postCommentPRRun = true
+							break
 						}
-						if !lastForcePush.IsZero() && run.CreatedAt.Before(lastForcePush) {
-							continue
+						key := run.Event + "\x00" + workflowKey(run)
+						if prev, ok := latestByEventWorkflow[key]; !ok || run.ID > prev.ID {
+							latestByEventWorkflow[key] = run
 						}
-						toApprove = append(toApprove, run.ID)
 					}
-					slices.Sort(toApprove)
+					var (
+						toApprove          []int64
+						skippedAtForcePush bool
+					)
+					if postCommentPRRun {
+						res.SkippedCause = "PR had a pull_request workflow run created after /ok-to-test comment"
+					} else {
+						for _, run := range latestByEventWorkflow {
+							if !isAwaitingApproval(run) {
+								continue
+							}
+							if run.CreatedAt.IsZero() || run.CreatedAt.After(opts.CommentCreatedAt) || run.CreatedAt.Before(pr.CreatedAt) {
+								continue
+							}
+							if !lastForcePush.IsZero() && !run.CreatedAt.After(lastForcePush) {
+								skippedAtForcePush = true
+								continue
+							}
+							toApprove = append(toApprove, run.ID)
+						}
+						if len(toApprove) == 0 && skippedAtForcePush {
+							res.SkippedCause = "awaiting workflow runs were not created strictly after the latest force-push"
+						}
+						slices.Sort(toApprove)
+					}
 					if len(toApprove) > 0 {
 						// re-verify head SHA and force-push timeline immediately before approving
 						prNow, err := client.GetPullRequest(ctx, opts.Owner, opts.Repo, pr.Number)
@@ -217,10 +247,10 @@ func Run(ctx context.Context, client Client, opts Options) (*Result, error) {
 						} else if prNow.State != "open" || !strings.EqualFold(prNow.Head.SHA, pr.Head.SHA) {
 							res.SkippedCause = "PR state or head SHA changed before /ok-to-test approval"
 							toApprove = nil
-						} else if fpNow, err := client.LatestHeadRefForcePushedAt(ctx, opts.Owner, opts.Repo, pr.Number); err != nil {
+						} else if fpsNow, err := client.ListHeadRefForcePushes(ctx, opts.Owner, opts.Repo, pr.Number); err != nil {
 							errs = append(errs, fmt.Errorf("failed to re-verify force-push history for PR #%d: %w", pr.Number, err))
 							toApprove = nil
-						} else if !fpNow.Equal(lastForcePush) {
+						} else if len(fpsNow) != len(forcePushes) || !latestForcePushAt(fpsNow).Equal(lastForcePush) || hasForcePushedBeforeCommit(fpsNow, pr.Head.SHA) {
 							res.SkippedCause = "PR head was force-pushed before /ok-to-test approval"
 							toApprove = nil
 						}
@@ -257,13 +287,10 @@ func Run(ctx context.Context, client Client, opts Options) (*Result, error) {
 		// pick the latest run per workflow path/name so we don't rerun superseded attempts
 		latestByWorkflow := make(map[string]gh.WorkflowRun)
 		for _, run := range runs {
-			if run.ID == opts.CurrentRunID || run.Event != "pull_request" || !matchesPRHead(run, pr, true) || isExcludedWorkflow(run, excluded) {
+			if run.ID == opts.CurrentRunID || run.Event != "pull_request" || !matchesPRHead(run, pr) || isExcludedWorkflow(run, excluded) {
 				continue
 			}
-			key := run.Path
-			if key == "" {
-				key = run.Name
-			}
+			key := workflowKey(run)
 			if prev, ok := latestByWorkflow[key]; !ok || run.ID > prev.ID {
 				latestByWorkflow[key] = run
 			}
@@ -305,20 +332,41 @@ func Run(ctx context.Context, client Client, opts Options) (*Result, error) {
 	return res, errors.Join(errs...)
 }
 
-func matchesPRHead(run gh.WorkflowRun, pr *gh.PullRequest, requireMeta bool) bool {
-	if run.HeadBranch != "" || requireMeta {
-		if pr.Head.Ref == "" || run.HeadBranch != pr.Head.Ref {
-			return false
+func workflowKey(run gh.WorkflowRun) string {
+	if run.Path != "" {
+		return run.Path
+	}
+	if run.Name != "" {
+		return run.Name
+	}
+	return strconv.FormatInt(run.ID, 10)
+}
+
+func latestForcePushAt(fps []gh.HeadRefForcePush) time.Time {
+	var latest time.Time
+	for _, fp := range fps {
+		if fp.CreatedAt.After(latest) {
+			latest = fp.CreatedAt
 		}
 	}
-	runRepo := ""
-	if run.HeadRepository != nil {
-		runRepo = run.HeadRepository.FullName
-	}
-	if runRepo != "" || requireMeta {
-		if pr.Head.Repo == nil || pr.Head.Repo.FullName == "" || !strings.EqualFold(runRepo, pr.Head.Repo.FullName) {
-			return false
+	return latest
+}
+
+func hasForcePushedBeforeCommit(fps []gh.HeadRefForcePush, headSHA string) bool {
+	for _, fp := range fps {
+		if fp.BeforeCommitOID != "" && strings.EqualFold(fp.BeforeCommitOID, headSHA) {
+			return true
 		}
+	}
+	return false
+}
+
+func matchesPRHead(run gh.WorkflowRun, pr *gh.PullRequest) bool {
+	if pr.Head.Ref == "" || run.HeadBranch != pr.Head.Ref {
+		return false
+	}
+	if run.HeadRepository == nil || pr.Head.Repo == nil || pr.Head.Repo.FullName == "" || !strings.EqualFold(run.HeadRepository.FullName, pr.Head.Repo.FullName) {
+		return false
 	}
 	if len(run.PullRequests) > 0 {
 		for _, linked := range run.PullRequests {

@@ -25,30 +25,31 @@ import (
 )
 
 type fakeClient struct {
-	branchSHAs       map[string]string
-	owners           map[string]map[string][]byte
-	prs              map[int]*gh.PullRequest
-	files            map[int][]gh.PullRequestFile
-	reviews          map[int][]gh.Review
-	reviewsErr       map[int]error
-	baseRefChanged   map[int]time.Time
-	openPRs          []gh.OpenPullRequestSummary
-	openBySHA        map[string][]int
-	checks           map[string][]gh.CheckRun
-	matchingRefs     []gh.GitRef
-	mqEntries        map[string][]gh.MergeQueueEntry
-	mqErr            error
-	mqErrByBranch    map[string]error
-	enqueueErr       error
-	disableAutoErr   error
-	updateCommentErr error
-	enqueued         map[string]string // nodeID -> expectedHeadOID
-	dequeued         []string
-	autoMerged       map[string]string
-	autoMergeOff     []string
-	existingComments map[int][]gh.IssueComment
-	comments         []string
-	updatedIDs       []int64
+	branchSHAs         map[string]string
+	owners             map[string]map[string][]byte
+	prs                map[int]*gh.PullRequest
+	files              map[int][]gh.PullRequestFile
+	reviews            map[int][]gh.Review
+	reviewsErr         map[int]error
+	baseRefChanged     map[int]time.Time
+	openPRs            []gh.OpenPullRequestSummary
+	openBySHA          map[string][]int
+	checks             map[string][]gh.CheckRun
+	matchingRefs       []gh.GitRef
+	mqEntries          map[string][]gh.MergeQueueEntry
+	mqErr              error
+	mqErrByBranch      map[string]error
+	enqueueErr         error
+	disableAutoErr     error
+	updateCommentErr   error
+	updateCommentErrBy map[int64]error
+	enqueued           map[string]string // nodeID -> expectedHeadOID
+	dequeued           []string
+	autoMerged         map[string]string
+	autoMergeOff       []string
+	existingComments   map[int][]gh.IssueComment
+	comments           []string
+	updatedIDs         []int64
 }
 
 func (f *fakeClient) GetBranchHeadSHA(_ context.Context, _, _, branch string) (string, error) {
@@ -160,6 +161,9 @@ func (f *fakeClient) CreateIssueComment(_ context.Context, _, _ string, _ int, b
 	return &gh.IssueComment{ID: 1, Body: body}, nil
 }
 func (f *fakeClient) UpdateIssueComment(_ context.Context, _, _ string, id int64, body string) (*gh.IssueComment, error) {
+	if err := f.updateCommentErrBy[id]; err != nil {
+		return nil, err
+	}
 	if f.updateCommentErr != nil {
 		return nil, f.updateCommentErr
 	}
@@ -734,18 +738,77 @@ func TestMergeQueueSync(t *testing.T) {
 			t.Fatalf("expected transient evalErr not to dequeue PR_11, dequeued=%v", fcTrans.dequeued)
 		}
 
-		// upsertComment falls back to CreateIssueComment when updating another bot's marker returns 403
+		// authoritative resting queued check still dequeues even on transient evalErr
+		fcQueuedTrans := &fakeClient{
+			prs: map[int]*gh.PullRequest{
+				11: {Number: 11, NodeID: "PR_11", State: "open", User: gh.User{ID: 1}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "sha11"}, ChangedFiles: 1, Commits: 1},
+			},
+			files:      map[int][]gh.PullRequestFile{11: {{Filename: "a.go"}}},
+			reviewsErr: map[int]error{11: &gh.APIError{StatusCode: 503, Message: "service unavailable"}},
+			checks: map[string][]gh.CheckRun{
+				"sha11": {{ID: 1, Name: "owners", Status: "queued", Output: gh.CheckRunOutput{Title: "Waiting for OWNERS approval"}, App: ownersApp}},
+			},
+			mqEntries: map[string][]gh.MergeQueueEntry{"main": {{PRNumber: 11}}},
+		}
+		if _, err := Run(context.Background(), fcQueuedTrans, Options{
+			Owner: "o", Repo: "r", OwnersAppID: ownersApp.ID, Branches: []string{"main"}, SweepQueued: true,
+		}); err != nil {
+			t.Fatalf("expected authoritative resting queued check to dequeue cleanly, got %v", err)
+		}
+		if len(fcQueuedTrans.dequeued) != 1 || fcQueuedTrans.dequeued[0] != "PR_11" {
+			t.Fatalf("expected PR_11 dequeued on resting queued check, dequeued=%v", fcQueuedTrans.dequeued)
+		}
+
+		// upsertComment continues past another bot's 403 marker comment to update our own, avoids duplicates on identical body, and does not swallow rate-limit 403
 		fcComment := &fakeClient{
+			existingComments: map[int][]gh.IssueComment{
+				12: {
+					{ID: 77, User: gh.User{Login: "other[bot]", Type: "Bot"}, Body: commentMarker + "\nother"},
+					{ID: 78, User: gh.User{Login: "merge[bot]", Type: "Bot"}, Body: commentMarker + "\nold"},
+				},
+			},
+			updateCommentErrBy: map[int64]error{
+				77: &gh.APIError{StatusCode: 403, Message: "cannot edit other app comment"},
+			},
+		}
+		if err := upsertComment(context.Background(), fcComment, "o", "r", 12, commentMarker+"\nnew"); err != nil {
+			t.Fatalf("expected 403 continue to update own comment, got %v", err)
+		}
+		if len(fcComment.updatedIDs) != 1 || fcComment.updatedIDs[0] != 78 || len(fcComment.comments) != 1 {
+			t.Fatalf("expected update on comment 78 without creating duplicate, updatedIDs=%v comments=%v", fcComment.updatedIDs, fcComment.comments)
+		}
+		fcComment.existingComments[12][1].Body = commentMarker + "\nnew"
+		fcComment.updatedIDs = nil
+		fcComment.comments = nil
+		if err := upsertComment(context.Background(), fcComment, "o", "r", 12, commentMarker+"\nnew"); err != nil {
+			t.Fatalf("expected identical own comment to no-op, got %v", err)
+		}
+		if len(fcComment.updatedIDs) != 0 || len(fcComment.comments) != 0 {
+			t.Fatalf("expected no writes when matching comment already exists, updatedIDs=%v comments=%v", fcComment.updatedIDs, fcComment.comments)
+		}
+		fcCommentCreate := &fakeClient{
 			existingComments: map[int][]gh.IssueComment{
 				12: {{ID: 77, User: gh.User{Login: "other[bot]", Type: "Bot"}, Body: commentMarker + "\nold"}},
 			},
 			updateCommentErr: &gh.APIError{StatusCode: 403, Message: "cannot edit other app comment"},
 		}
-		if err := upsertComment(context.Background(), fcComment, "o", "r", 12, commentMarker+"\nnew"); err != nil {
-			t.Fatalf("expected 403 update fallback to create comment, got %v", err)
+		if err := upsertComment(context.Background(), fcCommentCreate, "o", "r", 12, commentMarker+"\nnew"); err != nil {
+			t.Fatalf("expected 403 fallback to create comment when no own comment exists, got %v", err)
 		}
-		if len(fcComment.comments) != 1 || fcComment.comments[0] != commentMarker+"\nnew" {
-			t.Fatalf("expected fallback CreateIssueComment, comments=%v", fcComment.comments)
+		if len(fcCommentCreate.comments) != 1 || fcCommentCreate.comments[0] != commentMarker+"\nnew" {
+			t.Fatalf("expected fallback CreateIssueComment, comments=%v", fcCommentCreate.comments)
+		}
+		fcCommentRL := &fakeClient{
+			existingComments: map[int][]gh.IssueComment{
+				12: {{ID: 77, User: gh.User{Login: "merge[bot]", Type: "Bot"}, Body: commentMarker + "\nold"}},
+			},
+			updateCommentErr: &gh.APIError{StatusCode: 403, Message: "You have exceeded a secondary rate limit", RetryAfter: "60"},
+		}
+		if err := upsertComment(context.Background(), fcCommentRL, "o", "r", 12, commentMarker+"\nnew"); err == nil {
+			t.Fatal("expected rate-limit 403 not to fall through to CreateIssueComment")
+		}
+		if len(fcCommentRL.comments) != 0 {
+			t.Fatalf("expected no duplicate CreateIssueComment on rate-limit 403, comments=%v", fcCommentRL.comments)
 		}
 	})
 }

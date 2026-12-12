@@ -336,6 +336,19 @@ func Run(ctx context.Context, client Client, opts Options) ([]PRAction, error) {
 					actions = append(actions, PRAction{PRNumber: pr.Number, Action: "noop", Reason: reason})
 					continue
 				}
+			case checkQueued:
+				switch {
+				case evalErr != nil:
+					shouldDequeueReason = fmt.Sprintf("%s (OWNERS evaluation failed: %v)", reason, evalErr)
+				case dec.Held:
+					shouldDequeueReason = fmt.Sprintf("PR has label %q", opts.HoldLabel)
+				case !dec.Approved:
+					shouldDequeueReason = reason
+				default:
+					// avoid evicting or enqueuing when the PR passes OWNERS but a shared-SHA check is queued
+					actions = append(actions, PRAction{PRNumber: pr.Number, Action: "noop", Reason: fmt.Sprintf("%s (PR passes OWNERS)", reason)})
+					continue
+				}
 			case checkFailing:
 				switch {
 				case evalErr != nil:
@@ -480,6 +493,7 @@ func headBaseKey(headSHA, baseRef string) string {
 
 const (
 	checkFailing checkState = iota
+	checkQueued
 	checkPassing
 	checkPending
 )
@@ -514,7 +528,7 @@ func ownersCheckStatus(ctx context.Context, client Client, opts Options, headSHA
 	case ownerscheck.IsEvaluatingCheckRun(*latest):
 		return checkPending, fmt.Sprintf("%q check run is evaluating (%s)", opts.CheckName, latest.Status), nil
 	case latest.Status == "queued":
-		return checkFailing, fmt.Sprintf("%q check run is queued (%s)", opts.CheckName, latest.Output.Title), nil
+		return checkQueued, fmt.Sprintf("%q check run is queued (%s)", opts.CheckName, latest.Output.Title), nil
 	default:
 		return checkFailing, fmt.Sprintf("%q check run is %s/%s", opts.CheckName, latest.Status, latest.Conclusion), nil
 	}
@@ -584,21 +598,25 @@ func upsertComment(ctx context.Context, client Client, owner, repo string, prNum
 	if err != nil {
 		return err
 	}
+	var candidates []gh.IssueComment
 	for _, c := range comments {
 		if isBotComment(c.User) && strings.Contains(c.Body, commentMarker) {
 			if c.Body == body {
 				return nil
 			}
-			_, err := client.UpdateIssueComment(ctx, owner, repo, c.ID, body)
-			if err == nil {
-				return nil
-			}
-			var apiErr *gh.APIError
-			if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden {
-				break
-			}
-			return err
+			candidates = append(candidates, c)
 		}
+	}
+	for _, c := range candidates {
+		_, err := client.UpdateIssueComment(ctx, owner, repo, c.ID, body)
+		if err == nil {
+			return nil
+		}
+		var apiErr *gh.APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden && !gh.IsTransientError(err) {
+			continue
+		}
+		return err
 	}
 	_, err = client.CreateIssueComment(ctx, owner, repo, prNumber, body)
 	return err

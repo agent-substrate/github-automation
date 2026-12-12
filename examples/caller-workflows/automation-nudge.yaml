@@ -13,6 +13,8 @@
 # limitations under the License.
 
 # Copy to .github/workflows/automation-nudge.yaml on the default branch and active release-* branches.
+# Deploy updated owners-review-trigger.yaml to all managed branches before enabling the
+# owners-review-trigger conclusion check below.
 name: automation-nudge
 on:
   pull_request_target:
@@ -49,7 +51,8 @@ jobs:
          ((github.event.workflow_run.name == 'owners-review-trigger' &&
            github.event.workflow_run.path == '.github/workflows/owners-review-trigger.yaml' &&
            github.event.workflow_run.event == 'pull_request_review' &&
-           github.event.workflow_run.conclusion == 'success') ||
+           (github.event.workflow_run.conclusion == 'success' ||
+            github.event.workflow_run.conclusion == 'action_required')) ||
           (github.event.workflow_run.name == 'pr-workflow' &&
            github.event.workflow_run.path == '.github/workflows/pr-workflow.yaml' &&
            github.event.workflow_run.event == 'pull_request' &&

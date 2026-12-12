@@ -135,7 +135,7 @@ func TestRecordedEventReplay(t *testing.T) {
 		case r.URL.Path == "/repos/agent-substrate/substrate/actions/runs":
 			_, _ = w.Write([]byte(`{"workflow_runs":[
 				{"id":701,"name":"pr-workflow","path":".github/workflows/pr-workflow.yaml","event":"pull_request","head_branch":"fix","head_repository":{"full_name":"contrib/substrate"},"created_at":"2026-12-09T03:00:00Z","status":"completed","conclusion":"timed_out"},
-				{"id":702,"name":"owners-review-trigger","path":".github/workflows/owners-review-trigger.yaml","event":"pull_request_review","created_at":"2026-12-09T03:00:00Z","status":"action_required"}
+				{"id":702,"name":"owners-review-trigger","path":".github/workflows/owners-review-trigger.yaml","event":"pull_request_review","head_branch":"fix","head_repository":{"full_name":"contrib/substrate"},"created_at":"2026-12-09T03:00:00Z","status":"action_required"}
 			]}`))
 		case r.URL.Path == "/repos/agent-substrate/substrate/actions/runs/701/rerun-failed-jobs" && r.Method == http.MethodPost:
 			gotReranRun = true

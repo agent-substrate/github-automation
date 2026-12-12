@@ -71,8 +71,8 @@ type fakeClient struct {
 	pr             *gh.PullRequest
 	prSeq          []*gh.PullRequest
 	prCalls        int
-	lastForcePush  time.Time
-	forcePushSeq   []time.Time
+	forcePushes    []gh.HeadRefForcePush
+	forcePushSeq   [][]gh.HeadRefForcePush
 	forcePushCalls int
 	forcePushErr   error
 	runs           []gh.WorkflowRun
@@ -115,9 +115,9 @@ func (f *fakeClient) GetPullRequest(context.Context, string, string, int) (*gh.P
 	}
 	return f.pr, nil
 }
-func (f *fakeClient) LatestHeadRefForcePushedAt(context.Context, string, string, int) (time.Time, error) {
+func (f *fakeClient) ListHeadRefForcePushes(context.Context, string, string, int) ([]gh.HeadRefForcePush, error) {
 	if f.forcePushErr != nil {
-		return time.Time{}, f.forcePushErr
+		return nil, f.forcePushErr
 	}
 	if len(f.forcePushSeq) > 0 {
 		idx := f.forcePushCalls
@@ -127,7 +127,7 @@ func (f *fakeClient) LatestHeadRefForcePushedAt(context.Context, string, string,
 		}
 		return f.forcePushSeq[idx], nil
 	}
-	return f.lastForcePush, nil
+	return f.forcePushes, nil
 }
 func (f *fakeClient) ListWorkflowRunsForHeadSHA(context.Context, string, string, string) ([]gh.WorkflowRun, error) {
 	return f.runs, nil
@@ -222,13 +222,17 @@ func TestRunRetest(t *testing.T) {
 
 	t.Run("ok-to-test approves eligible action_required runs and blocks self/commit authors and newer runs", func(t *testing.T) {
 		forkRuns := []gh.WorkflowRun{
-			{ID: 10, Name: "pr-workflow", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "action_required", CreatedAt: commentTime.Add(-time.Minute)},
-			{ID: 11, Name: "owners-review-trigger", Event: "pull_request_review", Status: "action_required", CreatedAt: commentTime},
-			{ID: 12, Name: "verify", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "completed", Conclusion: "action_required", CreatedAt: commentTime.Add(-time.Minute)},
-			{ID: 16, Name: "passed", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "completed", Conclusion: "success", CreatedAt: commentTime.Add(-time.Minute)},
-			{ID: 13, Name: "post-comment", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "action_required", CreatedAt: commentTime.Add(time.Second)},
+			{ID: 9, Name: "pr-workflow", Path: ".github/workflows/pr-workflow.yaml", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "action_required", CreatedAt: commentTime.Add(-2 * time.Minute)},
+			{ID: 10, Name: "pr-workflow", Path: ".github/workflows/pr-workflow.yaml", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "action_required", CreatedAt: commentTime.Add(-time.Minute)},
+			{ID: 11, Name: "owners-review-trigger", Path: ".github/workflows/owners-review-trigger.yaml", Event: "pull_request_review", HeadBranch: "feat", HeadRepository: headRepo, Status: "action_required", CreatedAt: commentTime},
+			{ID: 12, Name: "verify", Path: ".github/workflows/verify.yaml", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "completed", Conclusion: "action_required", CreatedAt: commentTime.Add(-time.Minute)},
+			{ID: 16, Name: "passed", Path: ".github/workflows/passed.yaml", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "completed", Conclusion: "success", CreatedAt: commentTime.Add(-time.Minute)},
 			{ID: 14, Name: "push-run", Event: "push", HeadBranch: "feat", HeadRepository: headRepo, Status: "action_required", CreatedAt: commentTime.Add(-time.Minute)},
 			{ID: 15, Name: "wrong-repo", Event: "pull_request", HeadBranch: "feat", HeadRepository: &gh.Repository{FullName: "other/r"}, Status: "action_required", CreatedAt: commentTime.Add(-time.Minute)},
+			// deleted-fork pull_request_review run (nil HeadRepository) must be rejected
+			{ID: 17, Name: "deleted-fork-review", Path: ".github/workflows/deleted-fork.yaml", Event: "pull_request_review", HeadBranch: "feat", Status: "action_required", CreatedAt: commentTime.Add(-time.Minute)},
+			// post-comment pull_request_review run is not approved itself but does not abort pre-comment pull_request approvals
+			{ID: 18, Name: "late-review", Path: ".github/workflows/late-review.yaml", Event: "pull_request_review", HeadBranch: "feat", HeadRepository: headRepo, Status: "action_required", CreatedAt: commentTime.Add(time.Second)},
 		}
 		fc := &fakeClient{pr: pr, runs: forkRuns, owners: ownersFiles}
 		res, err := Run(context.Background(), fc, Options{
@@ -241,6 +245,19 @@ func TestRunRetest(t *testing.T) {
 		want := []int64{10, 11, 12}
 		if !slices.Equal(res.ApprovedIDs, want) || !slices.Equal(fc.approved, want) {
 			t.Errorf("expected approved runs %v, but got res=%v calls=%v", want, res.ApprovedIDs, fc.approved)
+		}
+
+		// a matching pull_request run created after /ok-to-test aborts approving older runs completely
+		postCommentRuns := append(slices.Clone(forkRuns), gh.WorkflowRun{
+			ID: 19, Name: "post-comment", Path: ".github/workflows/post-comment.yaml", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "action_required", CreatedAt: commentTime.Add(time.Second),
+		})
+		fcPost := &fakeClient{pr: pr, runs: postCommentRuns, owners: ownersFiles}
+		resPost, err := Run(context.Background(), fcPost, Options{
+			Owner: "o", Repo: "r", PRNumber: 12,
+			CommentAuthor: "area-rev", CommentAuthorID: 10, CommentBody: "/ok-to-test", CommentCreatedAt: commentTime,
+		})
+		if err != nil || len(resPost.ApprovedIDs) != 0 || len(fcPost.approved) != 0 || resPost.SkippedCause == "" {
+			t.Fatalf("expected post-comment pull_request run to abort approval, res=%+v approved=%v err=%v", resPost, fcPost.approved, err)
 		}
 
 		// unset CommentCreatedAt fails closed
@@ -297,7 +314,7 @@ func TestRunRetest(t *testing.T) {
 		}
 
 		// force-push at or after comment skips /ok-to-test completely
-		fcAfterFP := &fakeClient{pr: pr, runs: forkRuns, owners: ownersFiles, lastForcePush: commentTime}
+		fcAfterFP := &fakeClient{pr: pr, runs: forkRuns, owners: ownersFiles, forcePushes: []gh.HeadRefForcePush{{CreatedAt: commentTime, BeforeCommitOID: "oldsha"}}}
 		resFP, err := Run(context.Background(), fcAfterFP, Options{
 			Owner: "o", Repo: "r", PRNumber: 12,
 			CommentAuthor: "area-rev", CommentAuthorID: 10, CommentBody: "/ok-to-test", CommentCreatedAt: commentTime,
@@ -306,19 +323,38 @@ func TestRunRetest(t *testing.T) {
 			t.Fatalf("expected force-push at/after comment to skip approval, res=%+v err=%v", resFP, err)
 		}
 
-		// run predating an earlier force-push (swap back via fast-forward) is skipped, while newer run is approved
+		// run at or before an earlier force-push is skipped, while strictly newer run is approved
 		fpTime := commentTime.Add(-30 * time.Second)
 		fpRuns := []gh.WorkflowRun{
 			{ID: 21, Name: "stale-pre-fp", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "action_required", CreatedAt: fpTime.Add(-time.Second)},
-			{ID: 22, Name: "fresh-post-fp", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "action_required", CreatedAt: fpTime},
+			{ID: 22, Name: "same-sec-fp", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "action_required", CreatedAt: fpTime},
+			{ID: 23, Name: "fresh-post-fp", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "action_required", CreatedAt: fpTime.Add(time.Second)},
 		}
-		fcPreFP := &fakeClient{pr: pr, runs: fpRuns, owners: ownersFiles, lastForcePush: fpTime}
+		fcPreFP := &fakeClient{pr: pr, runs: fpRuns, owners: ownersFiles, forcePushes: []gh.HeadRefForcePush{{CreatedAt: fpTime, BeforeCommitOID: "other"}}}
 		resPreFP, err := Run(context.Background(), fcPreFP, Options{
 			Owner: "o", Repo: "r", PRNumber: 12,
 			CommentAuthor: "area-rev", CommentAuthorID: 10, CommentBody: "/ok-to-test", CommentCreatedAt: commentTime,
 		})
-		if err != nil || !slices.Equal(resPreFP.ApprovedIDs, []int64{22}) {
-			t.Fatalf("expected only run 22 at/after force-push to be approved, res=%+v err=%v", resPreFP, err)
+		if err != nil || !slices.Equal(resPreFP.ApprovedIDs, []int64{23}) {
+			t.Fatalf("expected only run 23 strictly after force-push to be approved, res=%+v err=%v", resPreFP, err)
+		}
+		fcSameSecOnly := &fakeClient{pr: pr, runs: fpRuns[:2], owners: ownersFiles, forcePushes: []gh.HeadRefForcePush{{CreatedAt: fpTime, BeforeCommitOID: "other"}}}
+		resSameSec, err := Run(context.Background(), fcSameSecOnly, Options{
+			Owner: "o", Repo: "r", PRNumber: 12,
+			CommentAuthor: "area-rev", CommentAuthorID: 10, CommentBody: "/ok-to-test", CommentCreatedAt: commentTime,
+		})
+		if err != nil || len(resSameSec.ApprovedIDs) != 0 || resSameSec.SkippedCause == "" {
+			t.Fatalf("expected same-second-only force-push skip to report SkippedCause, res=%+v err=%v", resSameSec, err)
+		}
+
+		// replaying a commit previously force-pushed away (fast-forward swap back) is rejected
+		fcBeforeOID := &fakeClient{pr: pr, runs: fpRuns, owners: ownersFiles, forcePushes: []gh.HeadRefForcePush{{CreatedAt: fpTime, BeforeCommitOID: "ABC"}}}
+		resBeforeOID, err := Run(context.Background(), fcBeforeOID, Options{
+			Owner: "o", Repo: "r", PRNumber: 12,
+			CommentAuthor: "area-rev", CommentAuthorID: 10, CommentBody: "/ok-to-test", CommentCreatedAt: commentTime,
+		})
+		if err != nil || len(resBeforeOID.ApprovedIDs) != 0 || resBeforeOID.SkippedCause == "" {
+			t.Fatalf("expected head SHA matching prior force-push beforeCommit to skip approval, res=%+v err=%v", resBeforeOID, err)
 		}
 
 		// head SHA swap between initial fetch and pre-approve re-check aborts approval

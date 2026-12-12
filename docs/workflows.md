@@ -110,7 +110,7 @@ Other organizations such as `agent-substrate-plugins` reuse `agent-substrate/git
 
 ## Triggers, Concurrency, And Sweeps
 
-- Keep `automation-nudge.yaml` and `owners-review-trigger.yaml` aligned across the default branch and active `release-*` branches because `merge_group` loads from `merge_group.head_sha` and `pull_request_review` loads from `refs/pull/N/merge`.
+- Keep `automation-nudge.yaml` and `owners-review-trigger.yaml` aligned across the default branch and active `release-*` branches because `merge_group` loads from `merge_group.head_sha` and `pull_request_review` loads from `refs/pull/N/merge`. When enabling the `owners-review-trigger` `conclusion` filter in `automation-nudge.yaml`, deploy the updated `owners-review-trigger.yaml` to the default branch and all active `release-*` branches first so existing PRs do not complete as `skipped`.
 - Dispatch modes are mutually exclusive: `reconcile` (`head_sha`), `merge-queue` (`head_sha`, or `pr` with `comment_id`), `merge-group` (`base_ref` and `merge_group_head`), and `sweep` (no target fields).
 - On `pull_request_target` `synchronize`, `nudge.yaml` sends a second `reconcile` dispatch for `event.before` when it differs from `head.sha`, so each SHA serializes in its own concurrency group.
 - `runner-reconcile.yaml` sets `concurrency` per job (`owners-<key>` and `mq-<key>`) with `cancel-in-progress: false`.

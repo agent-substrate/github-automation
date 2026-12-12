@@ -239,7 +239,11 @@ func runInternal(ctx context.Context, client Client, opts Options, skipUnchanged
 				return nil, err
 			}
 			failTitle := "OWNERS check failed closed"
-			failSummary := formatSummaryWithFooter(fmt.Sprintf("Failed to evaluate OWNERS: %v\n", err), docsGuideFooter)
+			errText := err.Error()
+			if len(errText) > 4096 {
+				errText = truncateUTF8(errText, 4096) + "..."
+			}
+			failSummary := formatSummaryWithFooter(fmt.Sprintf("Failed to evaluate OWNERS: %s\n", formatInlineCode(errText)), docsGuideFooter)
 			if skipUnchanged && shouldSkipSweepPublish(ctx, client, opts, targetSHA, "completed", "failure", failTitle, failSummary, evalStartedAt, now()) {
 				return nil, err
 			}
@@ -356,7 +360,38 @@ func matchesOrSupersedesLatest(runs []gh.CheckRun, checkName string, filterAppID
 	return latest.Status == status &&
 		latest.Conclusion == conclusion &&
 		latest.Output.Title == title &&
-		latest.Output.Summary == summary
+		stripSummaryBaseSHA(latest.Output.Summary) == stripSummaryBaseSHA(summary)
+}
+
+// stripSummaryBaseSHA removes the base commit SHA from PR section headings so
+// moving base branches do not trigger redundant Check Run writes during sweeps
+// when status, title, approvals, and uncovered paths are unchanged.
+func stripSummaryBaseSHA(s string) string {
+	lines := strings.Split(s, "\n")
+	changed := false
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "### PR #") || !strings.HasSuffix(line, ")") {
+			continue
+		}
+		headIdx := strings.LastIndex(line, ", head `")
+		if headIdx < 0 || line[headIdx-1] != '`' {
+			continue
+		}
+		atIdx := strings.LastIndex(line[:headIdx], " @ `")
+		if atIdx < 0 || atIdx+4 >= headIdx-1 {
+			continue
+		}
+		sha := line[atIdx+4 : headIdx-1]
+		if strings.ContainsAny(sha, "` \t") {
+			continue
+		}
+		lines[i] = line[:atIdx] + line[headIdx:]
+		changed = true
+	}
+	if !changed {
+		return s
+	}
+	return strings.Join(lines, "\n")
 }
 
 // SplitBranchPatterns splits a comma-separated branch pattern list while preserving empty elements for validation.
@@ -487,16 +522,13 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 		perOpts := opts
 		perOpts.PRNumber = 0
 		perOpts.HeadSHA = headSHA
-		var (
-			candidates    []int
-			evalStartedAt time.Time
-		)
+		var candidates []int
 		if since == 0 {
-			// full sweep reuses the open-PR snapshot from listStartedAt, so anchor freshness there
+			// full sweep reuses the open-PR snapshot from listStartedAt
 			candidates = candidatesBySHA[strings.ToLower(headSHA)]
-			evalStartedAt = listStartedAt
 		}
-		res, err := runInternal(ctx, cachedClient, perOpts, true, candidates, evalStartedAt)
+		// anchor freshness at listStartedAt for all sweeps because sweepCacheClient caches base branch heads
+		res, err := runInternal(ctx, cachedClient, perOpts, true, candidates, listStartedAt)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("head SHA %s: %w", headSHA, err))
 			continue
@@ -1286,7 +1318,16 @@ func truncateSummary(s string) string {
 	if len(s) <= maxCheckSummaryBytes {
 		return s
 	}
-	limit := maxCheckSummaryBytes - len(summaryTruncSuffix)
+	return truncateUTF8(s, maxCheckSummaryBytes-len(summaryTruncSuffix)) + summaryTruncSuffix
+}
+
+func truncateUTF8(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	if len(s) <= limit {
+		return s
+	}
 	cut := 0
 	for i := range s {
 		if i > limit {
@@ -1294,7 +1335,7 @@ func truncateSummary(s string) string {
 		}
 		cut = i
 	}
-	return s[:cut] + summaryTruncSuffix
+	return s[:cut]
 }
 
 func formatHandles(handles []string) string {
