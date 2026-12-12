@@ -162,6 +162,8 @@ func TestRecordedEventReplay(t *testing.T) {
 	t.Setenv("GITHUB_GRAPHQL_URL", srv.URL+"/graphql")
 	t.Setenv("GITHUB_TOKEN", "test-token")
 	t.Setenv("GITHUB_REPOSITORY", "agent-substrate/substrate")
+	t.Setenv("GITHUB_EVENT_PATH", "")
+	t.Setenv("GITHUB_EVENT_NAME", "")
 
 	writeEvent := func(name, payload string) string {
 		p := filepath.Join(t.TempDir(), name)
@@ -397,6 +399,10 @@ func TestRecordedEventReplay(t *testing.T) {
 		}
 		if err := run(context.Background(), []string{"retest", "--pr=42", "--comment-created-at=not-a-time"}, &out, &errBuf); err == nil {
 			t.Fatal("expected invalid --comment-created-at to fail")
+		}
+		prOpenedEv := writeEvent("pr_opened.json", `{"action":"opened","pull_request":{"number":42}}`)
+		if err := run(context.Background(), []string{"retest", "--event-path=" + prOpenedEv, "--pr=42", "--comment-created-at=not-a-time"}, &out, &errBuf); err == nil {
+			t.Fatal("expected invalid --comment-created-at to fail even when GITHUB_EVENT_PATH holds a pull_request event")
 		}
 		if err := run(context.Background(), []string{"owners-check", "--pr=42", "--branches=release-1.0", "--owners-app-id=888", "--dry-run=true"}, &out, &errBuf); err != nil {
 			t.Fatalf("owners-check --branches --owners-app-id failed: %v", err)
