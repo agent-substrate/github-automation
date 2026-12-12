@@ -38,6 +38,7 @@ permissions: {}
 
 jobs:
   nudge:
+    name: dispatch
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -81,9 +82,10 @@ jobs:
           MG_HEAD: ${{ github.event.merge_group.head_sha }}
         run: |
           set -euo pipefail
+          dispatched=0
           dispatch() {
             local mode="$1" head_sha="$2" pr="$3" comment_id="$4" base_ref="$5" mg_head="$6"
-            local payload
+            local payload resp run_url expected_prefix suffix
             payload="$(jq -n \
               --arg mode "${mode}" \
               --arg repo "${REPO}" \
@@ -92,8 +94,19 @@ jobs:
               --arg comment_id "${comment_id}" \
               --arg base_ref "${base_ref}" \
               --arg mg_head "${mg_head}" \
-              '{ref: "main", inputs: {mode: $mode, repo: $repo, head_sha: $head_sha, pr: $pr, comment_id: $comment_id, base_ref: $base_ref, merge_group_head: $mg_head}}')"
-            gh api --method POST "repos/${OWNER}/${RUNNER_REPO}/actions/workflows/reconcile.yaml/dispatches" --input - <<<"${payload}"
+              '{ref: "main", return_run_details: true, inputs: {mode: $mode, repo: $repo, head_sha: $head_sha, pr: $pr, comment_id: $comment_id, base_ref: $base_ref, merge_group_head: $mg_head}}')"
+            resp="$(gh api --method POST "repos/${OWNER}/${RUNNER_REPO}/actions/workflows/reconcile.yaml/dispatches" --input - <<<"${payload}")"
+            run_url="$(jq -r 'if type == "object" and (.html_url | type) == "string" then .html_url else empty end' <<<"${resp}" 2>/dev/null || true)"
+            expected_prefix="https://github.com/${OWNER}/${RUNNER_REPO}/actions/runs/"
+            suffix="${run_url#"${expected_prefix}"}"
+            if [[ "${run_url}" == "${expected_prefix}"* && "${suffix}" =~ ^[1-9][0-9]*$ ]]; then
+              printf 'dispatched mode=%s: %s\n' "${mode}" "${run_url}"
+              printf -- '- Dispatched `%s`: [reconcile run %s](%s)\n' "${mode}" "${suffix}" "${run_url}" >> "${GITHUB_STEP_SUMMARY}"
+            else
+              >&2 printf 'unexpected workflow_dispatch response (missing run html_url)\n'
+              printf -- '- Dispatched `%s` to [%s/%s](https://github.com/%s/%s/actions/workflows/reconcile.yaml)\n' "${mode}" "${OWNER}" "${RUNNER_REPO}" "${OWNER}" "${RUNNER_REPO}" >> "${GITHUB_STEP_SUMMARY}"
+            fi
+            dispatched=1
           }
           is_ci_workflow() {
             local target="$1" entry
@@ -144,3 +157,6 @@ jobs:
               exit 1
               ;;
           esac
+          if [[ "${dispatched}" -eq 1 ]]; then
+            printf '\nSee the [PR automation guide](https://github.com/agent-substrate/github-automation/blob/main/docs/using.md).\n' >> "${GITHUB_STEP_SUMMARY}"
+          fi

@@ -217,6 +217,7 @@ jobs:
           MG_HEAD: ${{ needs.resolve.outputs.merge_group_head }}
           BRANCHES: ${{ needs.resolve.outputs.branches }}
           OWNERS_APP_ID: ${{ needs.resolve.outputs.owners_app_id }}
+          DETAILS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           common=(
@@ -226,6 +227,7 @@ jobs:
             "--hold-label=DO NOT MERGE"
             "--check-name=owners"
             "--owners-app-id=${OWNERS_APP_ID}"
+            "--details-url=${DETAILS_URL}"
           )
           case "${MODE}" in
             reconcile)

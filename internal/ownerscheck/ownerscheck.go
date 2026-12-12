@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"path"
 	"slices"
 	"strings"
@@ -37,6 +38,8 @@ const (
 	sweepInProgressGrace = 10 * time.Minute
 	maxCheckSummaryBytes = 60000
 	summaryTruncSuffix   = "\n\n... (truncated)"
+	docsGuideURL         = "https://github.com/agent-substrate/github-automation/blob/main/docs/using.md"
+	docsGuideFooter      = "\nSee the [PR automation guide](" + docsGuideURL + ").\n"
 )
 
 // PRClient is the minimal read interface required to evaluate one pull request
@@ -67,6 +70,7 @@ type Options struct {
 	Owner          string
 	Repo           string
 	CheckName      string
+	DetailsURL     string
 	OwnersAppID    int64 // optional GitHub App ID filter used during sweep dedup/freshness checks
 	HoldLabel      string
 	PRNumber       int
@@ -147,6 +151,9 @@ func runInternal(ctx context.Context, client Client, opts Options, skipUnchanged
 	if opts.LocalOwnersDir != "" && !opts.DryRun {
 		return nil, fmt.Errorf("local-owners-dir is only allowed with --dry-run=true")
 	}
+	if err := validateDetailsURL(opts.DetailsURL); err != nil {
+		return nil, err
+	}
 	if len(opts.ManagedBases) > 0 {
 		if err := ValidateBranchPatterns(opts.ManagedBases); err != nil {
 			return nil, err
@@ -177,10 +184,11 @@ func runInternal(ctx context.Context, client Client, opts Options, skipUnchanged
 			initialStatus = "in_progress"
 		}
 		cr, err := client.CreateCheckRun(ctx, opts.Owner, opts.Repo, gh.CheckRunRequest{
-			Name:      opts.CheckName,
-			HeadSHA:   sha,
-			Status:    initialStatus,
-			StartedAt: now().UTC().Format(time.RFC3339),
+			Name:       opts.CheckName,
+			HeadSHA:    sha,
+			DetailsURL: opts.DetailsURL,
+			Status:     initialStatus,
+			StartedAt:  now().UTC().Format(time.RFC3339),
 			Output: gh.CheckRunOutput{
 				Title:   evaluatingTitle,
 				Summary: "Evaluating OWNERS approvals.",
@@ -227,13 +235,14 @@ func runInternal(ctx context.Context, client Client, opts Options, skipUnchanged
 		}
 		if !opts.DryRun && targetSHA != "" {
 			failTitle := "OWNERS check failed closed"
-			failSummary := truncateSummary(fmt.Sprintf("Failed to evaluate OWNERS: %v", err))
+			failSummary := formatSummaryWithFooter(fmt.Sprintf("Failed to evaluate OWNERS: %v\n", err), docsGuideFooter)
 			if skipUnchanged && shouldSkipSweepPublish(ctx, client, opts, targetSHA, "completed", "failure", failTitle, failSummary, evalStartedAt, now()) {
 				return nil, err
 			}
 			pubErr := finishCheckRun(ctx, client, opts, inProgressID, gh.CheckRunRequest{
 				Name:       opts.CheckName,
 				HeadSHA:    targetSHA,
+				DetailsURL: opts.DetailsURL,
 				Status:     "completed",
 				Conclusion: "failure",
 				Output: gh.CheckRunOutput{
@@ -271,6 +280,7 @@ func runInternal(ctx context.Context, client Client, opts Options, skipUnchanged
 	err = finishCheckRun(ctx, client, opts, inProgressID, gh.CheckRunRequest{
 		Name:       opts.CheckName,
 		HeadSHA:    res.TargetSHA,
+		DetailsURL: opts.DetailsURL,
 		Status:     status,
 		Conclusion: conclusion,
 		StartedAt:  startedAt,
@@ -427,6 +437,9 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 	}
 	if !opts.DryRun && opts.OwnersAppID <= 0 {
 		return nil, fmt.Errorf("owners-app-id must be > 0 when sweep is enabled without dry-run")
+	}
+	if err := validateDetailsURL(opts.DetailsURL); err != nil {
+		return nil, err
 	}
 	if len(opts.ManagedBases) > 0 {
 		if err := ValidateBranchPatterns(opts.ManagedBases); err != nil {
@@ -1148,9 +1161,47 @@ func buildResult(targetSHA, holdLabel string, decisions []PRDecision, groupByBas
 		TargetSHA: targetSHA,
 		Approved:  allApproved,
 		Title:     title,
-		Summary:   truncateSummary(b.String()),
+		Summary:   formatSummaryWithFooter(b.String(), docsGuideFooter),
 		Decisions: decisions,
 	}
+}
+
+func validateDetailsURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	for _, r := range raw {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return fmt.Errorf("invalid details-url %q: must not contain whitespace or control characters", raw)
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		return fmt.Errorf("invalid details-url %q: must be an https URL without userinfo", raw)
+	}
+	return nil
+}
+
+func formatSummaryWithFooter(body, footer string) string {
+	if footer == "" {
+		return truncateSummary(body)
+	}
+	if len(body)+len(footer) <= maxCheckSummaryBytes {
+		return body + footer
+	}
+	suffix := summaryTruncSuffix + "\n" + footer
+	limit := maxCheckSummaryBytes - len(suffix)
+	if limit < 0 {
+		return truncateSummary(body)
+	}
+	cut := 0
+	for i := range body {
+		if i > limit {
+			break
+		}
+		cut = i
+	}
+	return body[:cut] + suffix
 }
 
 func truncateSummary(s string) string {

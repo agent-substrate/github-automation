@@ -205,6 +205,7 @@ jobs:
           BRANCHES: ${{ steps.cfg.outputs.branches }}
           OWNERS_APP_ID: ${{ needs.list.outputs.owners_app_id }}
           SINCE: ${{ needs.list.outputs.since }}
+          DETAILS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           exec "${BIN}" owners-check \
@@ -214,6 +215,7 @@ jobs:
             "--hold-label=DO NOT MERGE" \
             "--check-name=owners" \
             "--owners-app-id=${OWNERS_APP_ID}" \
+            "--details-url=${DETAILS_URL}" \
             --sweep \
             "--since=${SINCE}"
 

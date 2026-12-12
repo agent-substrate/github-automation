@@ -557,6 +557,7 @@ type CheckRunOutput struct {
 type CheckRunRequest struct {
 	Name       string         `json:"name"`
 	HeadSHA    string         `json:"head_sha"`
+	DetailsURL string         `json:"details_url,omitempty"`
 	Status     string         `json:"status"`
 	Conclusion string         `json:"conclusion,omitempty"`
 	StartedAt  string         `json:"started_at,omitempty"`
@@ -944,12 +945,14 @@ func (c *Client) UpdateCheckRun(ctx context.Context, owner, repo string, checkRu
 	u := fmt.Sprintf("%s/repos/%s/%s/check-runs/%d", c.baseURL, url.PathEscape(owner), url.PathEscape(repo), checkRunID)
 	payload := struct {
 		Name       string         `json:"name,omitempty"`
+		DetailsURL string         `json:"details_url,omitempty"`
 		Status     string         `json:"status,omitempty"`
 		Conclusion string         `json:"conclusion,omitempty"`
 		StartedAt  string         `json:"started_at,omitempty"`
 		Output     CheckRunOutput `json:"output"`
 	}{
 		Name:       req.Name,
+		DetailsURL: req.DetailsURL,
 		Status:     req.Status,
 		Conclusion: req.Conclusion,
 		StartedAt:  req.StartedAt,
