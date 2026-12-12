@@ -96,10 +96,10 @@ jobs:
               --arg mg_head "${mg_head}" \
               '{ref: "main", return_run_details: true, inputs: {mode: $mode, repo: $repo, head_sha: $head_sha, pr: $pr, comment_id: $comment_id, base_ref: $base_ref, merge_group_head: $mg_head}}')"
             resp="$(gh api --method POST "repos/${OWNER}/${RUNNER_REPO}/actions/workflows/reconcile.yaml/dispatches" --input - <<<"${payload}")"
-            run_url="$(jq -r '.html_url // empty' <<<"${resp}")"
+            run_url="$(jq -r 'if type == "object" and (.html_url | type) == "string" then .html_url else empty end' <<<"${resp}" 2>/dev/null || true)"
             expected_prefix="https://github.com/${OWNER}/${RUNNER_REPO}/actions/runs/"
             suffix="${run_url#"${expected_prefix}"}"
-            if [[ "${run_url}" == "${expected_prefix}"* && "${suffix}" =~ ^[0-9]+$ ]]; then
+            if [[ "${run_url}" == "${expected_prefix}"* && "${suffix}" =~ ^[1-9][0-9]*$ ]]; then
               printf 'dispatched mode=%s: %s\n' "${mode}" "${run_url}"
               printf -- '- Dispatched `%s`: [reconcile run %s](%s)\n' "${mode}" "${suffix}" "${run_url}" >> "${GITHUB_STEP_SUMMARY}"
             else

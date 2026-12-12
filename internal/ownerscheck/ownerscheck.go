@@ -235,7 +235,7 @@ func runInternal(ctx context.Context, client Client, opts Options, skipUnchanged
 		}
 		if !opts.DryRun && targetSHA != "" {
 			failTitle := "OWNERS check failed closed"
-			failSummary := truncateSummary(fmt.Sprintf("Failed to evaluate OWNERS: %v\n%s", err, docsGuideFooter))
+			failSummary := formatSummaryWithFooter(fmt.Sprintf("Failed to evaluate OWNERS: %v\n", err), docsGuideFooter)
 			if skipUnchanged && shouldSkipSweepPublish(ctx, client, opts, targetSHA, "completed", "failure", failTitle, failSummary, evalStartedAt, now()) {
 				return nil, err
 			}
@@ -1157,12 +1157,11 @@ func buildResult(targetSHA, holdLabel string, decisions []PRDecision, groupByBas
 			title = "Blocked by hold label"
 		}
 	}
-	b.WriteString(docsGuideFooter)
 	return &Result{
 		TargetSHA: targetSHA,
 		Approved:  allApproved,
 		Title:     title,
-		Summary:   truncateSummary(b.String()),
+		Summary:   formatSummaryWithFooter(b.String(), docsGuideFooter),
 		Decisions: decisions,
 	}
 }
@@ -1171,11 +1170,38 @@ func validateDetailsURL(raw string) error {
 	if raw == "" {
 		return nil
 	}
+	for _, r := range raw {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return fmt.Errorf("invalid details-url %q: must not contain whitespace or control characters", raw)
+		}
+	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return fmt.Errorf("invalid details-url %q: must be an https URL", raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		return fmt.Errorf("invalid details-url %q: must be an https URL without userinfo", raw)
 	}
 	return nil
+}
+
+func formatSummaryWithFooter(body, footer string) string {
+	if footer == "" {
+		return truncateSummary(body)
+	}
+	if len(body)+len(footer) <= maxCheckSummaryBytes {
+		return body + footer
+	}
+	suffix := summaryTruncSuffix + "\n" + footer
+	limit := maxCheckSummaryBytes - len(suffix)
+	if limit < 0 {
+		return truncateSummary(body)
+	}
+	cut := 0
+	for i := range body {
+		if i > limit {
+			break
+		}
+		cut = i
+	}
+	return body[:cut] + suffix
 }
 
 func truncateSummary(s string) string {

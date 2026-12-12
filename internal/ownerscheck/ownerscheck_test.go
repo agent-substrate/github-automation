@@ -1270,12 +1270,29 @@ func TestDetailsURLAndDocsFooter(t *testing.T) {
 		t.Fatalf("expected sweep dedup skip despite newer DetailsURL, res=%+v err=%v", sweepRes, err)
 	}
 
-	for _, bad := range []string{"http://github.com/o/r/actions/runs/1", "javascript:alert(1)", "https://"} {
+	for _, bad := range []string{
+		"http://github.com/o/r/actions/runs/1",
+		"javascript:alert(1)",
+		"https://",
+		"https://:443/x",
+		"https://user:pass@github.com/o/r",
+		"https://github.com@evil.example/x",
+		"https://github.com/o/r\u202e",
+		"https://github.com/o/r with space",
+		"https://github.com/o/r\n",
+	} {
 		if _, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", HeadSHA: "head1234567890", DetailsURL: bad}); err == nil {
 			t.Errorf("Run accepted invalid DetailsURL %q", bad)
 		}
 		if _, err := RunSweep(context.Background(), fc, Options{Owner: "o", Repo: "r", OwnersAppID: 777, DetailsURL: bad}, 0); err == nil {
 			t.Errorf("RunSweep accepted invalid DetailsURL %q", bad)
 		}
+	}
+
+	// truncated summaries keep the docs footer intact within the byte limit
+	longBody := strings.Repeat("é", 35000) + "\n"
+	got := formatSummaryWithFooter(longBody, docsGuideFooter)
+	if len(got) > maxCheckSummaryBytes || !utf8.ValidString(got) || !strings.Contains(got, summaryTruncSuffix) || !strings.HasSuffix(got, docsGuideFooter) {
+		t.Fatalf("unexpected truncated summary with footer: len=%d valid=%v hasTrunc=%v hasFooter=%v", len(got), utf8.ValidString(got), strings.Contains(got, summaryTruncSuffix), strings.HasSuffix(got, docsGuideFooter))
 	}
 }
