@@ -224,6 +224,7 @@ func TestClientHardening(t *testing.T) {
 					t.Errorf("UpdateCheckRun should forward details_url, got %v", raw["details_url"])
 				}
 				if updateCalls == 1 {
+					w.Header().Set("Retry-After", "1")
 					w.WriteHeader(http.StatusTooManyRequests)
 					return
 				}
@@ -253,7 +254,7 @@ func TestClientHardening(t *testing.T) {
 		if _, err := c.UpdateCheckRun(context.Background(), "o", "r", 42, CheckRunRequest{Name: "owners", HeadSHA: "abc", DetailsURL: "https://github.com/o/runner/actions/runs/1", Status: "queued", StartedAt: "2026-12-10T08:00:00Z"}); err != nil || updateCalls != 2 {
 			t.Fatalf("expected UpdateCheckRun retry recovery, calls=%d err=%v", updateCalls, err)
 		}
-		wantSleeps := []time.Duration{time.Second, 20 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond}
+		wantSleeps := []time.Duration{time.Second, 20 * time.Millisecond, 10 * time.Millisecond, time.Second}
 		if !slices.Equal(sleeps, wantSleeps) {
 			t.Fatalf("expected retry delays %v, got %v", wantSleeps, sleeps)
 		}
@@ -580,6 +581,53 @@ func TestClientHardening(t *testing.T) {
 		}
 		if err := c.GraphQLMutation(context.Background(), "mutation { x }", nil, nil); err == nil || mutCalls != 1 {
 			t.Fatalf("expected GraphQLMutation not to retry, calls=%d err=%v", mutCalls, err)
+		}
+
+		// secondary rate limits: 429 without Retry-After and Retry-After > maxRetryDelay must fail immediately
+		for _, tc := range []struct {
+			name       string
+			status     int
+			retryAfter string
+		}{
+			{name: "429 without Retry-After", status: http.StatusTooManyRequests},
+			{name: "429 with long Retry-After", status: http.StatusTooManyRequests, retryAfter: "60"},
+			{name: "403 with long Retry-After", status: http.StatusForbidden, retryAfter: "60"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				calls := 0
+				sleepCalls := 0
+				rlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls++
+					if tc.retryAfter != "" {
+						w.Header().Set("Retry-After", tc.retryAfter)
+					}
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(`{"message":"You have exceeded a secondary rate limit"}`))
+				}))
+				defer rlSrv.Close()
+				rlc := NewClient("tok", WithBaseURL(rlSrv.URL))
+				rlc.sleepFn = func(context.Context, time.Duration) error {
+					sleepCalls++
+					return nil
+				}
+				_, err := rlc.GetBranchHeadSHA(context.Background(), "o", "r", "main")
+				if err == nil || calls != 1 || sleepCalls != 0 {
+					t.Fatalf("expected immediate failure without retry, calls=%d sleeps=%d err=%v", calls, sleepCalls, err)
+				}
+				if !IsTransientError(err) {
+					t.Fatalf("expected rate-limit error to be classified transient, got %v", err)
+				}
+			})
+		}
+
+		if IsTransientError(&APIError{StatusCode: http.StatusForbidden, Message: "Resource not accessible by integration"}) {
+			t.Fatal("permission 403 must not be classified transient")
+		}
+		if !IsTransientError(&GraphQLError{Types: []string{"RATE_LIMITED"}, Messages: []string{"API rate limit exceeded"}}) {
+			t.Fatal("GraphQL RATE_LIMITED should be classified transient")
+		}
+		if IsTransientError(&GraphQLError{Types: []string{"FORBIDDEN"}, Messages: []string{"denied"}}) {
+			t.Fatal("GraphQL FORBIDDEN must not be classified transient")
 		}
 
 		transportCalls := 0

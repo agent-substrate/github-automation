@@ -234,6 +234,10 @@ func runInternal(ctx context.Context, client Client, opts Options, skipUnchanged
 			return nil, err
 		}
 		if !opts.DryRun && targetSHA != "" {
+			// In sweep mode, avoid overwriting an existing check with fail-closed failure on transient API errors.
+			if skipUnchanged && gh.IsTransientError(err) {
+				return nil, err
+			}
 			failTitle := "OWNERS check failed closed"
 			failSummary := formatSummaryWithFooter(fmt.Sprintf("Failed to evaluate OWNERS: %v\n", err), docsGuideFooter)
 			if skipUnchanged && shouldSkipSweepPublish(ctx, client, opts, targetSHA, "completed", "failure", failTitle, failSummary, evalStartedAt, now()) {
@@ -474,6 +478,7 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 		}
 		candidatesBySHA[key] = append(candidatesBySHA[key], p.Number)
 	}
+	cachedClient := newSweepCacheClient(client)
 	var (
 		results []*Result
 		errs    []error
@@ -491,7 +496,7 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 			candidates = candidatesBySHA[strings.ToLower(headSHA)]
 			evalStartedAt = listStartedAt
 		}
-		res, err := runInternal(ctx, client, perOpts, true, candidates, evalStartedAt)
+		res, err := runInternal(ctx, cachedClient, perOpts, true, candidates, evalStartedAt)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("head SHA %s: %w", headSHA, err))
 			continue
@@ -499,6 +504,79 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 		results = append(results, res)
 	}
 	return results, errors.Join(errs...)
+}
+
+type cachedTree struct {
+	entries   []gh.TreeEntry
+	truncated bool
+}
+
+// sweepCacheClient memoizes base-branch head SHAs and immutable git tree/file reads
+// across one RunSweep invocation so large repos do not refetch OWNERS trees per PR.
+type sweepCacheClient struct {
+	Client
+	branchSHAs map[string]string
+	trees      map[string]cachedTree
+	nonRec     map[string]cachedTree
+	files      map[string][]byte
+}
+
+func newSweepCacheClient(base Client) *sweepCacheClient {
+	return &sweepCacheClient{
+		Client:     base,
+		branchSHAs: make(map[string]string),
+		trees:      make(map[string]cachedTree),
+		nonRec:     make(map[string]cachedTree),
+		files:      make(map[string][]byte),
+	}
+}
+
+func (c *sweepCacheClient) GetBranchHeadSHA(ctx context.Context, owner, repo, branch string) (string, error) {
+	key := owner + "/" + repo + ":" + branch
+	if sha, ok := c.branchSHAs[key]; ok {
+		return sha, nil
+	}
+	sha, err := c.Client.GetBranchHeadSHA(ctx, owner, repo, branch)
+	if err == nil && sha != "" {
+		c.branchSHAs[key] = sha
+	}
+	return sha, err
+}
+
+func (c *sweepCacheClient) ListTree(ctx context.Context, owner, repo, sha string) ([]gh.TreeEntry, bool, error) {
+	key := owner + "/" + repo + ":" + sha
+	if t, ok := c.trees[key]; ok {
+		return t.entries, t.truncated, nil
+	}
+	entries, truncated, err := c.Client.ListTree(ctx, owner, repo, sha)
+	if err == nil {
+		c.trees[key] = cachedTree{entries: entries, truncated: truncated}
+	}
+	return entries, truncated, err
+}
+
+func (c *sweepCacheClient) ListTreeNonRecursive(ctx context.Context, owner, repo, treeSHA string) ([]gh.TreeEntry, bool, error) {
+	key := owner + "/" + repo + ":" + treeSHA
+	if t, ok := c.nonRec[key]; ok {
+		return t.entries, t.truncated, nil
+	}
+	entries, truncated, err := c.Client.ListTreeNonRecursive(ctx, owner, repo, treeSHA)
+	if err == nil {
+		c.nonRec[key] = cachedTree{entries: entries, truncated: truncated}
+	}
+	return entries, truncated, err
+}
+
+func (c *sweepCacheClient) GetFileRaw(ctx context.Context, owner, repo, ref, filePath string) ([]byte, error) {
+	key := owner + "/" + repo + ":" + ref + ":" + filePath
+	if data, ok := c.files[key]; ok {
+		return slices.Clone(data), nil
+	}
+	data, err := c.Client.GetFileRaw(ctx, owner, repo, ref, filePath)
+	if err == nil {
+		c.files[key] = slices.Clone(data)
+	}
+	return data, err
 }
 
 func runFromPR(ctx context.Context, client Client, opts Options, markInProgress func(string) error) (*Result, []*gh.PullRequest, error) {

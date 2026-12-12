@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -159,35 +160,25 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func isRetryableResponse(code int, hdr http.Header) bool {
-	if code == http.StatusTooManyRequests || code >= http.StatusInternalServerError {
-		return true
+func parseRetryAfter(retryAfter string) (time.Duration, bool) {
+	v := strings.TrimSpace(retryAfter)
+	if v == "" {
+		return 0, false
 	}
-	return code == http.StatusForbidden && strings.TrimSpace(hdr.Get("Retry-After")) != ""
+	if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
+		return time.Duration(secs) * time.Second, true
+	}
+	if when, err := http.ParseTime(v); err == nil {
+		d := time.Until(when)
+		if d < 0 {
+			return 0, true
+		}
+		return d, true
+	}
+	return 0, false
 }
 
-func isRetryableTransportError(ctx context.Context, err error) bool {
-	if ctx.Err() != nil {
-		return false
-	}
-	return !errors.Is(err, context.Canceled) &&
-		!errors.Is(err, context.DeadlineExceeded) &&
-		!errors.Is(err, errCrossOriginRedirect)
-}
-
-func (c *Client) computeRetryDelay(retryAfter string, attempt int) time.Duration {
-	if v := strings.TrimSpace(retryAfter); v != "" {
-		if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
-			return min(time.Duration(secs)*time.Second, maxRetryDelay)
-		}
-		if when, err := http.ParseTime(v); err == nil {
-			d := time.Until(when)
-			if d < 0 {
-				return 0
-			}
-			return min(d, maxRetryDelay)
-		}
-	}
+func (c *Client) backoffDelay(attempt int) time.Duration {
 	base := c.retryBaseDelay
 	if base <= 0 {
 		return 0
@@ -199,16 +190,59 @@ func (c *Client) computeRetryDelay(retryAfter string, attempt int) time.Duration
 	return d
 }
 
+// retryDelayForResponse returns the delay to wait before retrying an HTTP response.
+// Rate-limit responses (429/403) retry only when Retry-After is present and within maxRetryDelay,
+// so secondary rate-limit windows are never hammered early.
+func (c *Client) retryDelayForResponse(code int, hdr http.Header, attempt int) (time.Duration, bool) {
+	if code == http.StatusTooManyRequests || code == http.StatusForbidden {
+		d, ok := parseRetryAfter(hdr.Get("Retry-After"))
+		if !ok || d > maxRetryDelay {
+			return 0, false
+		}
+		return d, true
+	}
+	if code >= http.StatusInternalServerError {
+		if d, ok := parseRetryAfter(hdr.Get("Retry-After")); ok {
+			if d > maxRetryDelay {
+				return 0, false
+			}
+			return d, true
+		}
+		return c.backoffDelay(attempt), true
+	}
+	return 0, false
+}
+
+func isRetryableTransportError(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	return !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, errCrossOriginRedirect)
+}
+
 // APIError represents a non-2xx HTTP response from GitHub
 type APIError struct {
 	StatusCode int
 	Method     string
 	URL        string
 	Message    string
+	RetryAfter string
 }
 
 func (e *APIError) Error() string {
 	return fmt.Sprintf("github api %s %s returned %d: %s", e.Method, e.URL, e.StatusCode, e.Message)
+}
+
+// GraphQLError represents one or more GraphQL errors returned by GitHub
+type GraphQLError struct {
+	Types    []string
+	Messages []string
+}
+
+func (e *GraphQLError) Error() string {
+	return fmt.Sprintf("github graphql error: %s", strings.Join(e.Messages, "; "))
 }
 
 // IsNotFound reports whether err is a GitHub 404 response
@@ -220,6 +254,44 @@ func (c *Client) IsNotFound(err error) bool {
 func IsNotFound(err error) bool {
 	var apiErr *APIError
 	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
+}
+
+// IsTransientError reports whether err looks like a temporary transport, 5xx, or rate-limit failure
+func IsTransientError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode >= http.StatusInternalServerError {
+			return true
+		}
+		if apiErr.StatusCode == http.StatusForbidden {
+			if strings.TrimSpace(apiErr.RetryAfter) != "" || strings.Contains(strings.ToLower(apiErr.Message), "rate limit") {
+				return true
+			}
+		}
+		return false
+	}
+	var gqlErr *GraphQLError
+	if errors.As(err, &gqlErr) {
+		for _, typ := range gqlErr.Types {
+			if strings.EqualFold(typ, "RATE_LIMITED") || strings.EqualFold(typ, "SERVICE_UNAVAILABLE") || strings.EqualFold(typ, "INTERNAL") {
+				return true
+			}
+		}
+		for _, msg := range gqlErr.Messages {
+			if strings.Contains(strings.ToLower(msg), "rate limit") {
+				return true
+			}
+		}
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
 
 func (c *Client) newRequest(ctx context.Context, method, rawURL string, body io.Reader, accept string) (*http.Request, error) {
@@ -274,7 +346,7 @@ func (c *Client) doWithRetry(ctx context.Context, method, rawURL string, reqBody
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			if retryable && attempt+1 < attempts && isRetryableTransportError(ctx, err) {
-				delay := c.computeRetryDelay("", attempt)
+				delay := c.backoffDelay(attempt)
 				if sleepErr := c.sleepFn(ctx, delay); sleepErr != nil {
 					return nil, nil, sleepErr
 				}
@@ -293,12 +365,13 @@ func (c *Client) doWithRetry(ctx context.Context, method, rawURL string, reqBody
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			return data, resp.Header, nil
 		}
-		if retryable && attempt+1 < attempts && isRetryableResponse(resp.StatusCode, resp.Header) {
-			delay := c.computeRetryDelay(resp.Header.Get("Retry-After"), attempt)
-			if err := c.sleepFn(ctx, delay); err != nil {
-				return nil, nil, err
+		if retryable && attempt+1 < attempts {
+			if delay, ok := c.retryDelayForResponse(resp.StatusCode, resp.Header, attempt); ok {
+				if err := c.sleepFn(ctx, delay); err != nil {
+					return nil, nil, err
+				}
+				continue
 			}
-			continue
 		}
 		msg := strings.TrimSpace(string(data))
 		var ghErr struct {
@@ -312,6 +385,7 @@ func (c *Client) doWithRetry(ctx context.Context, method, rawURL string, reqBody
 			Method:     method,
 			URL:        rawURL,
 			Message:    msg,
+			RetryAfter: strings.TrimSpace(resp.Header.Get("Retry-After")),
 		}
 	}
 	return nil, nil, fmt.Errorf("request %s %s exhausted retries", method, rawURL)
@@ -395,6 +469,7 @@ func (c *Client) graphql(ctx context.Context, query string, variables map[string
 	var resp struct {
 		Data   json.RawMessage `json:"data"`
 		Errors []struct {
+			Type    string `json:"type"`
 			Message string `json:"message"`
 		} `json:"errors"`
 	}
@@ -402,11 +477,15 @@ func (c *Client) graphql(ctx context.Context, query string, variables map[string
 		return err
 	}
 	if len(resp.Errors) > 0 {
+		types := make([]string, 0, len(resp.Errors))
 		msgs := make([]string, 0, len(resp.Errors))
 		for _, e := range resp.Errors {
+			if e.Type != "" {
+				types = append(types, e.Type)
+			}
 			msgs = append(msgs, e.Message)
 		}
-		return fmt.Errorf("github graphql error: %s", strings.Join(msgs, "; "))
+		return &GraphQLError{Types: types, Messages: msgs}
 	}
 	trimmed := bytes.TrimSpace(resp.Data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -629,11 +708,12 @@ type MergeQueueEntry struct {
 
 // OpenPullRequestSummary is a lightweight summary returned by GraphQL open PR sweeps
 type OpenPullRequestSummary struct {
-	Number      int
-	HeadRefOID  string
-	BaseRefName string
-	UpdatedAt   time.Time
-	IsDraft     bool
+	Number           int
+	HeadRefOID       string
+	BaseRefName      string
+	UpdatedAt        time.Time
+	IsDraft          bool
+	AutoMergeEnabled bool
 }
 
 // GetRepository fetches metadata for owner/repo
@@ -797,7 +877,7 @@ func (c *Client) GetPullRequest(ctx context.Context, owner, repo string, number 
 func (c *Client) ListOpenPullRequestsByHeadSHA(ctx context.Context, owner, repo, headSHA string) ([]int, error) {
 	const q = `query($owner: String!, $repo: String!, $cursor: String) {
 		repository(owner: $owner, name: $repo) {
-			pullRequests(states: OPEN, first: 100, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+			pullRequests(states: OPEN, first: 100, after: $cursor, orderBy: {field: CREATED_AT, direction: DESC}) {
 				pageInfo { hasNextPage endCursor }
 				nodes { number headRefOid }
 			}
@@ -1099,7 +1179,7 @@ func (c *Client) ListOpenPullRequests(ctx context.Context, owner, repo string, u
 		repository(owner: $owner, name: $repo) {
 			pullRequests(states: OPEN, first: 100, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
 				pageInfo { hasNextPage endCursor }
-				nodes { number headRefOid baseRefName updatedAt isDraft }
+				nodes { number headRefOid baseRefName updatedAt isDraft autoMergeRequest { mergeMethod } }
 			}
 		}
 	}`
@@ -1116,11 +1196,14 @@ func (c *Client) ListOpenPullRequests(ctx context.Context, owner, repo string, u
 						EndCursor   string `json:"endCursor"`
 					} `json:"pageInfo"`
 					Nodes []struct {
-						Number      int       `json:"number"`
-						HeadRefOID  string    `json:"headRefOid"`
-						BaseRefName string    `json:"baseRefName"`
-						UpdatedAt   time.Time `json:"updatedAt"`
-						IsDraft     bool      `json:"isDraft"`
+						Number           int       `json:"number"`
+						HeadRefOID       string    `json:"headRefOid"`
+						BaseRefName      string    `json:"baseRefName"`
+						UpdatedAt        time.Time `json:"updatedAt"`
+						IsDraft          bool      `json:"isDraft"`
+						AutoMergeRequest *struct {
+							MergeMethod string `json:"mergeMethod"`
+						} `json:"autoMergeRequest"`
 					} `json:"nodes"`
 				} `json:"pullRequests"`
 			} `json:"repository"`
@@ -1136,11 +1219,12 @@ func (c *Client) ListOpenPullRequests(ctx context.Context, owner, repo string, u
 				return out, nil
 			}
 			out = append(out, OpenPullRequestSummary{
-				Number:      n.Number,
-				HeadRefOID:  n.HeadRefOID,
-				BaseRefName: n.BaseRefName,
-				UpdatedAt:   n.UpdatedAt,
-				IsDraft:     n.IsDraft,
+				Number:           n.Number,
+				HeadRefOID:       n.HeadRefOID,
+				BaseRefName:      n.BaseRefName,
+				UpdatedAt:        n.UpdatedAt,
+				IsDraft:          n.IsDraft,
+				AutoMergeEnabled: n.AutoMergeRequest != nil,
 			})
 		}
 		if !resp.Repository.PullRequests.PageInfo.HasNextPage {

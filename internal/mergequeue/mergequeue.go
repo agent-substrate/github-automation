@@ -19,8 +19,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	gh "github.com/agent-substrate/github-automation/internal/github"
@@ -63,6 +65,7 @@ func HasEnqueueCommand(body string) bool {
 // Client is the subset of GitHub API calls used by merge-queue
 type Client interface {
 	ownerscheck.PRClient
+	ListOpenPullRequests(ctx context.Context, owner, repo string, updatedSince time.Time) ([]gh.OpenPullRequestSummary, error)
 	ListOpenPullRequestsByHeadSHA(ctx context.Context, owner, repo, headSHA string) ([]int, error)
 	ListMatchingRefs(ctx context.Context, owner, repo, prefix string) ([]gh.GitRef, error)
 	ListCheckRunsForRef(ctx context.Context, owner, repo, ref, checkName string, appID int64) ([]gh.CheckRun, error)
@@ -183,6 +186,18 @@ func Run(ctx context.Context, client Client, opts Options) ([]PRAction, error) {
 				}
 			}
 			entriesByBranch[branch] = m
+		}
+		if opts.AutoMerge {
+			openPRs, err := client.ListOpenPullRequests(ctx, opts.Owner, opts.Repo, time.Time{})
+			if err != nil {
+				errs = append(errs, fmt.Errorf("failed to list open PRs for auto-merge sweep: %w", err))
+			} else {
+				for _, p := range openPRs {
+					if p.AutoMergeEnabled && ownerscheck.MatchBranch(p.BaseRefName, opts.Branches) {
+						prNums = append(prNums, p.Number)
+					}
+				}
+			}
 		}
 		slices.Sort(prNums)
 		prNums = slices.Compact(prNums)
@@ -324,6 +339,10 @@ func Run(ctx context.Context, client Client, opts Options) ([]PRAction, error) {
 			case checkFailing:
 				switch {
 				case evalErr != nil:
+					if gh.IsTransientError(evalErr) {
+						errs = append(errs, fmt.Errorf("failed to evaluate OWNERS for PR #%d: %w", pr.Number, evalErr))
+						continue
+					}
 					shouldDequeueReason = fmt.Sprintf("%s (OWNERS evaluation failed: %v)", reason, evalErr)
 				case dec.Held:
 					shouldDequeueReason = fmt.Sprintf("PR has label %q", opts.HoldLabel)
@@ -571,6 +590,13 @@ func upsertComment(ctx context.Context, client Client, owner, repo string, prNum
 				return nil
 			}
 			_, err := client.UpdateIssueComment(ctx, owner, repo, c.ID, body)
+			if err == nil {
+				return nil
+			}
+			var apiErr *gh.APIError
+			if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden {
+				break
+			}
 			return err
 		}
 	}
