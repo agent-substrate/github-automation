@@ -384,13 +384,10 @@ func runOwnersCheck(ctx context.Context, args []string, stdout, stderr io.Writer
 
 	if *sweep {
 		results, err := ownerscheck.RunSweep(ctx, client, opts, *sweepSince)
-		if err != nil {
-			return err
-		}
 		for _, res := range results {
 			fmt.Fprintf(stdout, "SHA %s: approved=%v published=%v (%s)\n", res.TargetSHA, res.Approved, res.Published, res.Title)
 		}
-		return nil
+		return err
 	}
 
 	ev, err := loadEventPayload(*eventPath)

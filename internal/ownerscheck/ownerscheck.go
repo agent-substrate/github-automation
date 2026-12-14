@@ -38,17 +38,20 @@ const (
 	MergeQueueRefPrefix        = "heads/gh-readonly-queue/"
 	evaluatingTitle            = "Evaluating OWNERS"
 	sweepInProgressGrace       = 10 * time.Minute
-	mergeGroupSweepGrace       = 2 * time.Minute
-	defaultSweepRateLimitFloor = 250
-	defaultSweepConcurrency    = 4
+	mergeGroupSweepGrace       = 5 * time.Minute
+	defaultSweepRateLimitFloor = 1000
+	defaultSweepRateLimitPct   = 20
+	defaultSweepConcurrency    = 2
 	maxCheckSummaryBytes       = 60000
 	summaryTruncSuffix         = "\n\n... (truncated)"
 	docsGuideURL               = "https://github.com/agent-substrate/github-automation/blob/main/docs/using.md"
 	docsGuideFooter            = "\nSee the [PR automation guide](" + docsGuideURL + ").\n"
 )
 
+var errFlightPanicked = errors.New("concurrent cache loader panicked")
+
 type rateLimitReporter interface {
-	RateLimitRemaining() (core int, coreKnown bool, graphql int, graphqlKnown bool)
+	RateLimitStatus() gh.RateLimitSnapshot
 }
 
 // PRClient is the minimal read interface required to evaluate one pull request
@@ -89,8 +92,8 @@ type Options struct {
 	MergeGroupHead        string
 	LocalOwnersDir        string // allowed only when DryRun is true
 	DryRun                bool
-	MinRateLimitRemaining int // optional floor for RunSweep; 0 defaults to 250, < 0 disables
-	SweepConcurrency      int // optional worker concurrency for RunSweep; <= 0 defaults to 4
+	MinRateLimitRemaining int // optional floor for RunSweep; 0 defaults to max(1000, 20% of limit), < 0 disables
+	SweepConcurrency      int // optional worker concurrency for RunSweep; <= 0 defaults to 2
 	nowFn                 func() time.Time
 }
 
@@ -500,15 +503,6 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 	if opts.nowFn != nil {
 		now = opts.nowFn
 	}
-	minRateLimit := opts.MinRateLimitRemaining
-	if minRateLimit == 0 {
-		minRateLimit = defaultSweepRateLimitFloor
-	}
-	listStartedAt := now()
-	var cutoff time.Time
-	if since > 0 {
-		cutoff = listStartedAt.UTC().Add(-since)
-	}
 	cachedClient := newSweepCacheClient(client)
 	var (
 		results []*Result
@@ -517,16 +511,27 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 
 	// Backfill stalled merge_group entries first so lost merge_group dispatches recover quickly
 	// even on large repositories with many open PRs.
-	mgResults, mgErr := sweepMergeGroups(ctx, client, cachedClient, opts, listStartedAt, minRateLimit, now)
+	mgResults, mgStopped, mgErr := sweepMergeGroups(ctx, client, cachedClient, opts, now)
 	results = append(results, mgResults...)
 	if mgErr != nil {
 		errs = append(errs, mgErr)
 	}
+	if mgStopped {
+		return results, errors.Join(errs...)
+	}
 
-	if err := checkSweepRateLimit(client, minRateLimit); err != nil {
+	if err := ctx.Err(); err != nil {
+		return results, errors.Join(append(errs, err)...)
+	}
+	if err := checkSweepRateLimit(client, opts.MinRateLimitRemaining); err != nil {
 		return results, errors.Join(append(errs, err)...)
 	}
 
+	prListStartedAt := now()
+	var cutoff time.Time
+	if since > 0 {
+		cutoff = prListStartedAt.UTC().Add(-since)
+	}
 	openPRs, err := client.ListOpenPullRequests(ctx, opts.Owner, opts.Repo, cutoff)
 	if err != nil {
 		return results, errors.Join(append(errs, err)...)
@@ -546,11 +551,14 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 		}
 		candidatesBySHA[key] = append(candidatesBySHA[key], p.Number)
 	}
+	if len(shaOrder) == 0 {
+		return results, errors.Join(errs...)
+	}
 	workers := opts.SweepConcurrency
 	if workers <= 0 {
 		workers = defaultSweepConcurrency
 	}
-	if workers > len(shaOrder) && len(shaOrder) > 0 {
+	if workers > len(shaOrder) {
 		workers = len(shaOrder)
 	}
 
@@ -571,14 +579,23 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 				if stoppedAtRL.Load() {
 					return
 				}
+				if err := ctx.Err(); err != nil {
+					if stoppedAtRL.CompareAndSwap(false, true) {
+						rlErrMu.Lock()
+						rlErr = err
+						rlErrMu.Unlock()
+					}
+					return
+				}
 				i := int(nextIdx.Add(1) - 1)
 				if i >= len(shaOrder) {
 					return
 				}
-				if err := checkSweepRateLimit(client, minRateLimit); err != nil {
+				if err := checkSweepRateLimit(client, opts.MinRateLimitRemaining); err != nil {
 					if stoppedAtRL.CompareAndSwap(false, true) {
+						rem := max(0, len(shaOrder)-i)
 						rlErrMu.Lock()
-						rlErr = fmt.Errorf("%w (%d/%d PR head SHAs remaining)", err, len(shaOrder)-i, len(shaOrder))
+						rlErr = fmt.Errorf("%w (%d/%d PR head SHAs remaining)", err, rem, len(shaOrder))
 						rlErrMu.Unlock()
 					}
 					return
@@ -589,13 +606,22 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 				perOpts.HeadSHA = headSHA
 				var candidates []int
 				if since == 0 {
-					// full sweep reuses the open-PR snapshot from listStartedAt
+					// full sweep reuses the open-PR snapshot from prListStartedAt
 					candidates = candidatesBySHA[strings.ToLower(headSHA)]
 				}
-				// anchor freshness at listStartedAt for all sweeps because sweepCacheClient caches base branch heads
-				res, err := runInternal(ctx, cachedClient, perOpts, true, candidates, listStartedAt)
+				// anchor freshness at prListStartedAt for all sweeps because sweepCacheClient caches base branch heads
+				res, err := runInternal(ctx, cachedClient, perOpts, true, candidates, prListStartedAt)
 				if err != nil {
 					prErrs[i] = fmt.Errorf("head SHA %s: %w", headSHA, err)
+					if gh.IsRateLimitError(err) {
+						if stoppedAtRL.CompareAndSwap(false, true) {
+							rem := max(0, len(shaOrder)-int(nextIdx.Load()))
+							rlErrMu.Lock()
+							rlErr = fmt.Errorf("stopped sweep early after GitHub rate-limit error (%d/%d PR head SHAs remaining)", rem, len(shaOrder))
+							rlErrMu.Unlock()
+						}
+						return
+					}
 					continue
 				}
 				prResults[i] = res
@@ -617,20 +643,39 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 	return results, errors.Join(errs...)
 }
 
-func checkSweepRateLimit(client Client, minRemaining int) error {
-	if minRemaining <= 0 {
+func effectiveSweepRateLimitFloor(configured, observedLimit int) int {
+	if configured > 0 {
+		return configured
+	}
+	floor := defaultSweepRateLimitFloor
+	if observedLimit > 0 {
+		if pct := observedLimit * defaultSweepRateLimitPct / 100; pct > floor {
+			floor = pct
+		}
+	}
+	return floor
+}
+
+func checkSweepRateLimit(client Client, configuredFloor int) error {
+	if configuredFloor < 0 {
 		return nil
 	}
 	rl, ok := client.(rateLimitReporter)
 	if !ok {
 		return nil
 	}
-	core, coreKnown, gql, gqlKnown := rl.RateLimitRemaining()
-	if coreKnown && core < minRemaining {
-		return fmt.Errorf("stopped sweep early: GitHub core API rate limit remaining (%d) below %d floor", core, minRemaining)
+	st := rl.RateLimitStatus()
+	if st.CoreRemaining >= 0 {
+		floor := effectiveSweepRateLimitFloor(configuredFloor, st.CoreLimit)
+		if st.CoreRemaining < floor {
+			return fmt.Errorf("stopped sweep early: GitHub core API rate limit remaining (%d) below %d floor", st.CoreRemaining, floor)
+		}
 	}
-	if gqlKnown && gql < minRemaining {
-		return fmt.Errorf("stopped sweep early: GitHub graphql API rate limit remaining (%d) below %d floor", gql, minRemaining)
+	if st.GraphQLRemaining >= 0 {
+		floor := effectiveSweepRateLimitFloor(configuredFloor, st.GraphQLLimit)
+		if st.GraphQLRemaining < floor {
+			return fmt.Errorf("stopped sweep early: GitHub graphql API rate limit remaining (%d) below %d floor", st.GraphQLRemaining, floor)
+		}
 	}
 	return nil
 }
@@ -654,13 +699,13 @@ func (c *mergeGroupCacheClient) GetFileRaw(ctx context.Context, owner, repo, ref
 	return c.cache.GetFileRaw(ctx, owner, repo, ref, filePath)
 }
 
-func sweepMergeGroups(ctx context.Context, client Client, cache *sweepCacheClient, opts Options, listStartedAt time.Time, minRateLimit int, now func() time.Time) ([]*Result, error) {
+func sweepMergeGroups(ctx context.Context, client Client, cache *sweepCacheClient, opts Options, now func() time.Time) ([]*Result, bool, error) {
 	refs, err := client.ListMatchingRefs(ctx, opts.Owner, opts.Repo, MergeQueueRefPrefix)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list active merge queue refs: %w", err)
+		return nil, gh.IsRateLimitError(err) || ctx.Err() != nil, fmt.Errorf("failed to list active merge queue refs: %w", err)
 	}
 	if len(refs) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	wantPrefix := "refs/" + MergeQueueRefPrefix
 	branchSet := make(map[string]struct{})
@@ -679,7 +724,7 @@ func sweepMergeGroups(ctx context.Context, client Client, cache *sweepCacheClien
 		}
 	}
 	if len(branchSet) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	branches := make([]string, 0, len(branchSet))
 	for b := range branchSet {
@@ -692,15 +737,20 @@ func sweepMergeGroups(ctx context.Context, client Client, cache *sweepCacheClien
 		checkName = DefaultCheckName
 	}
 	mgClient := &mergeGroupCacheClient{Client: client, cache: cache}
+	mgStartedAt := now()
 	seenHeads := make(map[string]struct{})
 	var (
 		results []*Result
 		errs    []error
 	)
 	for _, branch := range branches {
-		if err := checkSweepRateLimit(client, minRateLimit); err != nil {
+		if err := ctx.Err(); err != nil {
 			errs = append(errs, err)
-			break
+			return results, true, errors.Join(errs...)
+		}
+		if err := checkSweepRateLimit(client, opts.MinRateLimitRemaining); err != nil {
+			errs = append(errs, err)
+			return results, true, errors.Join(errs...)
 		}
 		entries, err := client.ListMergeQueueEntries(ctx, opts.Owner, opts.Repo, branch)
 		if err != nil {
@@ -708,6 +758,9 @@ func sweepMergeGroups(ctx context.Context, client Client, cache *sweepCacheClien
 				continue
 			}
 			errs = append(errs, fmt.Errorf("merge queue %q: %w", branch, err))
+			if gh.IsRateLimitError(err) {
+				return results, true, errors.Join(errs...)
+			}
 			continue
 		}
 		for _, entry := range entries {
@@ -720,13 +773,20 @@ func sweepMergeGroups(ctx context.Context, client Client, cache *sweepCacheClien
 			}
 			seenHeads[headKey] = struct{}{}
 
-			if err := checkSweepRateLimit(client, minRateLimit); err != nil {
+			if err := ctx.Err(); err != nil {
 				errs = append(errs, err)
-				return results, errors.Join(errs...)
+				return results, true, errors.Join(errs...)
+			}
+			if err := checkSweepRateLimit(client, opts.MinRateLimitRemaining); err != nil {
+				errs = append(errs, err)
+				return results, true, errors.Join(errs...)
 			}
 			needsBackfill, checkErr := mergeGroupNeedsBackfill(ctx, client, opts, checkName, entry, now())
 			if checkErr != nil {
 				errs = append(errs, fmt.Errorf("merge group %s (%s): %w", entry.HeadCommitOID, branch, checkErr))
+				if gh.IsRateLimitError(checkErr) {
+					return results, true, errors.Join(errs...)
+				}
 				continue
 			}
 			if !needsBackfill {
@@ -738,15 +798,18 @@ func sweepMergeGroups(ctx context.Context, client Client, cache *sweepCacheClien
 			perOpts.HeadSHA = ""
 			perOpts.BaseRef = branch
 			perOpts.MergeGroupHead = entry.HeadCommitOID
-			res, err := runInternal(ctx, mgClient, perOpts, true, nil, listStartedAt)
+			res, err := runInternal(ctx, mgClient, perOpts, true, nil, mgStartedAt)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("merge group %s (%s): %w", entry.HeadCommitOID, branch, err))
+				if gh.IsRateLimitError(err) {
+					return results, true, errors.Join(errs...)
+				}
 				continue
 			}
 			results = append(results, res)
 		}
 	}
-	return results, errors.Join(errs...)
+	return results, false, errors.Join(errs...)
 }
 
 func mergeGroupNeedsBackfill(ctx context.Context, client Client, opts Options, checkName string, entry gh.MergeQueueEntry, now time.Time) (bool, error) {
@@ -776,9 +839,13 @@ func mergeGroupNeedsBackfill(ctx context.Context, client Client, opts Options, c
 		}
 		return true, nil
 	}
-	readyAt := entry.HeadCommitCommittedAt
-	if readyAt.IsZero() {
-		readyAt = entry.EnqueuedAt
+	// Start from EnqueuedAt and advance to HeadCommitCommittedAt only when it reflects a newer
+	// rebuild commit that is not implausibly far in the future.
+	readyAt := entry.EnqueuedAt
+	if !entry.HeadCommitCommittedAt.IsZero() &&
+		(readyAt.IsZero() || entry.HeadCommitCommittedAt.After(readyAt)) &&
+		!entry.HeadCommitCommittedAt.After(now.Add(time.Minute)) {
+		readyAt = entry.HeadCommitCommittedAt
 	}
 	if !readyAt.IsZero() && now.Sub(readyAt) < mergeGroupSweepGrace {
 		return false, nil
@@ -834,17 +901,28 @@ func (fc *flightCache[T]) do(ctx context.Context, key string, fn func() (T, erro
 	fc.flight[key] = call
 	fc.mu.Unlock()
 
-	val, err := fn()
+	var (
+		val       T
+		err       error
+		completed bool
+	)
+	defer func() {
+		if !completed {
+			call.err = errFlightPanicked
+		}
+		fc.mu.Lock()
+		delete(fc.flight, key)
+		if completed && err == nil {
+			fc.values[key] = clone(val)
+		}
+		fc.mu.Unlock()
+		close(call.done)
+	}()
+
+	val, err = fn()
 	call.val = val
 	call.err = err
-
-	fc.mu.Lock()
-	delete(fc.flight, key)
-	if err == nil {
-		fc.values[key] = clone(val)
-	}
-	fc.mu.Unlock()
-	close(call.done)
+	completed = true
 
 	if err != nil {
 		var zero T
@@ -890,6 +968,9 @@ func (c *sweepCacheClient) GetBranchHeadSHA(ctx context.Context, owner, repo, br
 	}, func(s string) string { return s })
 }
 
+// ListMatchingRefs caches active merge-queue refs for the PR sweep only (mergeGroupCacheClient
+// bypasses this method). PR head SHAs come from the prListStartedAt open-PR snapshot, so caching
+// refs for isActiveMergeQueueHead cannot miss a merge-group head created after the snapshot.
 func (c *sweepCacheClient) ListMatchingRefs(ctx context.Context, owner, repo, prefix string) ([]gh.GitRef, error) {
 	key := owner + "/" + repo + ":" + prefix
 	return c.matchingRefs.do(ctx, key, func() ([]gh.GitRef, error) {

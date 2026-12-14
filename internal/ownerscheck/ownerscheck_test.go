@@ -67,14 +67,34 @@ type fakeClient struct {
 	reviewsErrByPR        map[int]error
 	updatedIDs            []int64
 	coreRem               int
+	coreLimit             int
 	coreRemKnown          bool
 	gqlRem                int
+	gqlLimit              int
 	gqlRemKnown           bool
 	mqEntriesByBranch     map[string][]gh.MergeQueueEntry
 }
 
-func (f *fakeClient) RateLimitRemaining() (int, bool, int, bool) {
-	return f.coreRem, f.coreRemKnown, f.gqlRem, f.gqlRemKnown
+func (f *fakeClient) RateLimitStatus() gh.RateLimitSnapshot {
+	st := gh.RateLimitSnapshot{
+		CoreRemaining:    -1,
+		CoreLimit:        -1,
+		GraphQLRemaining: -1,
+		GraphQLLimit:     -1,
+	}
+	if f.coreRemKnown {
+		st.CoreRemaining = f.coreRem
+		if f.coreLimit > 0 {
+			st.CoreLimit = f.coreLimit
+		}
+	}
+	if f.gqlRemKnown {
+		st.GraphQLRemaining = f.gqlRem
+		if f.gqlLimit > 0 {
+			st.GraphQLLimit = f.gqlLimit
+		}
+	}
+	return st
 }
 
 func (f *fakeClient) GetBranchHeadSHA(_ context.Context, _, _, branch string) (string, error) {
@@ -1570,6 +1590,8 @@ func TestRunSweepMergeGroupBackfill(t *testing.T) {
 			mkGitRef("refs/heads/gh-readonly-queue/main/pr-2-mgfresh", "mgfresh"),
 			mkGitRef("refs/heads/gh-readonly-queue/main/pr-3-mgdone", "mgdone"),
 			mkGitRef("refs/heads/gh-readonly-queue/main/pr-4-mgstuck", "mgstuck"),
+			mkGitRef("refs/heads/gh-readonly-queue/main/pr-6-mgpreserved", "mgpreserved"),
+			mkGitRef("refs/heads/gh-readonly-queue/main/pr-7-mgfuture", "mgfuture"),
 			mkGitRef("refs/heads/gh-readonly-queue/release-1.0/pr-5-mgunmanaged", "mgunmanaged"),
 		},
 		mqEntries: []gh.MergeQueueEntry{
@@ -1578,7 +1600,7 @@ func TestRunSweepMergeGroupBackfill(t *testing.T) {
 				State:                 "AWAITING_CHECKS",
 				EnqueuedAt:            now.Add(-10 * time.Minute),
 				HeadCommitOID:         "mgstale",
-				HeadCommitCommittedAt: now.Add(-5 * time.Minute),
+				HeadCommitCommittedAt: now.Add(-6 * time.Minute), // older than 5m grace
 				PRNumber:              1,
 				PRHeadRefOID:          "prhead1",
 				PRState:               "OPEN",
@@ -1588,7 +1610,7 @@ func TestRunSweepMergeGroupBackfill(t *testing.T) {
 				State:                 "AWAITING_CHECKS",
 				EnqueuedAt:            now.Add(-10 * time.Minute),
 				HeadCommitOID:         "mgfresh",
-				HeadCommitCommittedAt: now.Add(-30 * time.Second), // within 2m grace
+				HeadCommitCommittedAt: now.Add(-2 * time.Minute), // within 5m grace
 				PRNumber:              2,
 				PRHeadRefOID:          "prhead2",
 				PRState:               "OPEN",
@@ -1598,7 +1620,7 @@ func TestRunSweepMergeGroupBackfill(t *testing.T) {
 				State:                 "AWAITING_CHECKS",
 				EnqueuedAt:            now.Add(-10 * time.Minute),
 				HeadCommitOID:         "mgdone",
-				HeadCommitCommittedAt: now.Add(-5 * time.Minute),
+				HeadCommitCommittedAt: now.Add(-6 * time.Minute),
 				PRNumber:              3,
 				PRHeadRefOID:          "prhead3",
 				PRState:               "OPEN",
@@ -1623,6 +1645,26 @@ func TestRunSweepMergeGroupBackfill(t *testing.T) {
 				PRHeadRefOID:          "prhead5",
 				PRState:               "OPEN",
 			},
+			{
+				Position:              6,
+				State:                 "AWAITING_CHECKS",
+				EnqueuedAt:            now.Add(-2 * time.Minute), // enqueued recently
+				HeadCommitOID:         "mgpreserved",
+				HeadCommitCommittedAt: now.Add(-30 * time.Minute), // preserved old commit date must not skip grace
+				PRNumber:              6,
+				PRHeadRefOID:          "prhead6",
+				PRState:               "OPEN",
+			},
+			{
+				Position:              7,
+				State:                 "AWAITING_CHECKS",
+				EnqueuedAt:            now.Add(-10 * time.Minute), // older than 5m grace
+				HeadCommitOID:         "mgfuture",
+				HeadCommitCommittedAt: now.Add(2 * time.Hour), // forged future commit date must not suppress backfill
+				PRNumber:              7,
+				PRHeadRefOID:          "prhead7",
+				PRState:               "OPEN",
+			},
 		},
 		checkRuns: map[string][]gh.CheckRun{
 			"mgdone":  {mkCheckRun(10, "owners", "completed", "success", now.Add(-4*time.Minute), 999)},
@@ -1631,18 +1673,22 @@ func TestRunSweepMergeGroupBackfill(t *testing.T) {
 		prs: map[int]*gh.PullRequest{
 			1: {Number: 1, State: "open", User: gh.User{ID: 10, Login: "author"}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "prhead1"}, Commits: 1, ChangedFiles: 1},
 			4: {Number: 4, State: "open", User: gh.User{ID: 10, Login: "author"}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "prhead4"}, Commits: 1, ChangedFiles: 1},
+			7: {Number: 7, State: "open", User: gh.User{ID: 10, Login: "author"}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "prhead7"}, Commits: 1, ChangedFiles: 1},
 		},
 		files: map[int][]gh.PullRequestFile{
 			1: {{Filename: "a.go"}},
 			4: {{Filename: "d.go"}},
+			7: {{Filename: "g.go"}},
 		},
 		reviews: map[int][]gh.Review{
 			1: {{ID: 1, State: "APPROVED", CommitID: "prhead1", User: gh.User{ID: 20, Login: "alice"}, SubmittedAt: now.Add(-12 * time.Minute).Format(time.RFC3339)}},
 			4: {{ID: 2, State: "APPROVED", CommitID: "prhead4", User: gh.User{ID: 20, Login: "alice"}, SubmittedAt: now.Add(-22 * time.Minute).Format(time.RFC3339)}},
+			7: {{ID: 3, State: "APPROVED", CommitID: "prhead7", User: gh.User{ID: 20, Login: "alice"}, SubmittedAt: now.Add(-12 * time.Minute).Format(time.RFC3339)}},
 		},
 		commitFiles: map[string][]gh.PullRequestFile{
-			"mgstale": {{Filename: "a.go"}},
-			"mgstuck": {{Filename: "d.go"}},
+			"mgstale":  {{Filename: "a.go"}},
+			"mgstuck":  {{Filename: "d.go"}},
+			"mgfuture": {{Filename: "g.go"}},
 		},
 	}
 	wrapper := &mgCompareFake{
@@ -1658,6 +1704,11 @@ func TestRunSweepMergeGroupBackfill(t *testing.T) {
 				TotalCommits: 1,
 				Commits:      []gh.Commit{{SHA: "mgstuck", Parents: []gh.CommitRef{{SHA: "base1"}}, Files: []gh.PullRequestFile{{Filename: "d.go"}}}},
 			},
+			"mgfuture": {
+				Status:       "ahead",
+				TotalCommits: 1,
+				Commits:      []gh.Commit{{SHA: "mgfuture", Parents: []gh.CommitRef{{SHA: "base1"}}, Files: []gh.PullRequestFile{{Filename: "g.go"}}}},
+			},
 		},
 	}
 
@@ -1671,17 +1722,17 @@ func TestRunSweepMergeGroupBackfill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunSweep failed: %v", err)
 	}
-	if len(results) != 2 {
-		t.Fatalf("expected 2 backfilled merge group results (mgstale + mgstuck), got %d: %+v", len(results), results)
+	if len(results) != 3 {
+		t.Fatalf("expected 3 backfilled merge group results (mgstale + mgstuck + mgfuture), got %d: %+v", len(results), results)
 	}
-	if len(fc.created) != 2 {
-		t.Fatalf("expected 2 published check runs, got %+v", fc.created)
+	if len(fc.created) != 3 {
+		t.Fatalf("expected 3 published check runs, got %+v", fc.created)
 	}
 	for _, cr := range fc.created {
 		if cr.Status != "completed" || cr.Conclusion != "success" {
 			t.Errorf("expected completed/success check run, got %+v", cr)
 		}
-		if cr.HeadSHA != "mgstale" && cr.HeadSHA != "mgstuck" {
+		if cr.HeadSHA != "mgstale" && cr.HeadSHA != "mgstuck" && cr.HeadSHA != "mgfuture" {
 			t.Errorf("unexpected backfilled head SHA %q", cr.HeadSHA)
 		}
 	}
@@ -1701,29 +1752,112 @@ func (m *mgCompareFake) CompareCommits(ctx context.Context, owner, repo, base, h
 
 func TestRunSweepRateLimitGuard(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
-	fc := &fakeClient{
-		branchSHAs: map[string]string{"main": "base1"},
-		owners: map[string]map[string][]byte{
-			"base1": {"OWNERS": []byte("approvers:\n  - alice\n")},
-		},
-		openPRs: []gh.OpenPullRequestSummary{
-			{Number: 1, HeadRefOID: "head1", BaseRefName: "main", UpdatedAt: now},
-			{Number: 2, HeadRefOID: "head2", BaseRefName: "main", UpdatedAt: now},
-		},
-		coreRem:      100,
-		coreRemKnown: true,
-	}
 
-	_, err := RunSweep(context.Background(), fc, Options{
-		Owner:                 "o",
-		Repo:                  "r",
-		ManagedBases:          []string{"main"},
-		OwnersAppID:           999,
-		MinRateLimitRemaining: 250,
-		DryRun:                true,
-		nowFn:                 func() time.Time { return now },
-	}, 0)
-	if err == nil || !strings.Contains(err.Error(), "rate limit remaining (100) below 250 floor") {
-		t.Fatalf("expected rate-limit floor error, got %v", err)
-	}
+	t.Run("dynamic 20 percent floor scales with limit", func(t *testing.T) {
+		fc := &fakeClient{
+			branchSHAs: map[string]string{"main": "base1"},
+			owners: map[string]map[string][]byte{
+				"base1": {"OWNERS": []byte("approvers:\n  - alice\n")},
+			},
+			openPRs: []gh.OpenPullRequestSummary{
+				{Number: 1, HeadRefOID: "head1", BaseRefName: "main", UpdatedAt: now},
+			},
+			coreRem:      2500,
+			coreLimit:    15000, // 20% = 3000 > 2500
+			coreRemKnown: true,
+		}
+		_, err := RunSweep(context.Background(), fc, Options{
+			Owner:        "o",
+			Repo:         "r",
+			ManagedBases: []string{"main"},
+			OwnersAppID:  999,
+			DryRun:       true,
+			nowFn:        func() time.Time { return now },
+		}, 0)
+		if err == nil || !strings.Contains(err.Error(), "rate limit remaining (2500) below 3000 floor") {
+			t.Fatalf("expected dynamic 3000 floor error, got %v", err)
+		}
+	})
+
+	t.Run("secondary 429 rate-limit error stops remaining PRs early", func(t *testing.T) {
+		fc := &fakeClient{
+			branchSHAs: map[string]string{"main": "base1"},
+			owners: map[string]map[string][]byte{
+				"base1": {"OWNERS": []byte("approvers:\n  - alice\n")},
+			},
+			openPRs: []gh.OpenPullRequestSummary{
+				{Number: 1, HeadRefOID: "head1", BaseRefName: "main", UpdatedAt: now},
+				{Number: 2, HeadRefOID: "head2", BaseRefName: "main", UpdatedAt: now},
+				{Number: 3, HeadRefOID: "head3", BaseRefName: "main", UpdatedAt: now},
+			},
+			prs: map[int]*gh.PullRequest{
+				1: {Number: 1, State: "open", User: gh.User{ID: 10, Login: "author"}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "head1"}, Commits: 1, ChangedFiles: 1},
+				2: {Number: 2, State: "open", User: gh.User{ID: 10, Login: "author"}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "head2"}, Commits: 1, ChangedFiles: 1},
+				3: {Number: 3, State: "open", User: gh.User{ID: 10, Login: "author"}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "head3"}, Commits: 1, ChangedFiles: 1},
+			},
+			files: map[int][]gh.PullRequestFile{
+				1: {{Filename: "a.go"}},
+				2: {{Filename: "b.go"}},
+				3: {{Filename: "c.go"}},
+			},
+			reviewsErrByPR: map[int]error{
+				1: &gh.APIError{StatusCode: 429, Method: "GET", URL: "/reviews", Message: "secondary rate limit", RetryAfter: "60"},
+			},
+			coreRem:      4500,
+			coreLimit:    5000,
+			coreRemKnown: true,
+		}
+		_, err := RunSweep(context.Background(), fc, Options{
+			Owner:            "o",
+			Repo:             "r",
+			ManagedBases:     []string{"main"},
+			OwnersAppID:      999,
+			SweepConcurrency: 1,
+			DryRun:           true,
+			nowFn:            func() time.Time { return now },
+		}, 0)
+		if err == nil || !strings.Contains(err.Error(), "stopped sweep early after GitHub rate-limit error (2/3 PR head SHAs remaining)") {
+			t.Fatalf("expected early stop after secondary rate limit, got %v", err)
+		}
+	})
+
+	t.Run("flightCache leader panic unblocks waiters cleanly", func(t *testing.T) {
+		fc := newFlightCache[string]()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		leaderDone := make(chan struct{})
+		go func() {
+			defer func() {
+				_ = recover()
+				close(leaderDone)
+			}()
+			_, _ = fc.do(context.Background(), "k", func() (string, error) {
+				close(started)
+				<-release
+				panic("boom")
+			}, func(s string) string { return s })
+		}()
+		<-started
+		fc.mu.Lock()
+		call := fc.flight["k"]
+		fc.mu.Unlock()
+		if call == nil {
+			t.Fatal("expected in-flight call entry while leader is running")
+		}
+		close(release)
+		<-leaderDone
+		select {
+		case <-call.done:
+		default:
+			t.Fatal("in-flight call.done was not closed after leader panic")
+		}
+		if !errors.Is(call.err, errFlightPanicked) {
+			t.Fatalf("expected errFlightPanicked, got %v", call.err)
+		}
+		// Subsequent caller must succeed cleanly after panic cleanup.
+		v, err := fc.do(context.Background(), "k", func() (string, error) { return "ok", nil }, func(s string) string { return s })
+		if err != nil || v != "ok" {
+			t.Fatalf("expected clean retry after panic, got v=%q err=%v", v, err)
+		}
+	})
 }
