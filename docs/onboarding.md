@@ -2,13 +2,13 @@
 
 This runbook lists the steps an organization admin needs to onboard an active public repository to `github-automation` or offboard one cleanly. Private, archived, and disabled repositories are not supported by the public `automation-runner`.
 
-Creating a repository from `repo-template` copies `.github/workflows/*` and `OWNERS`, but GitHub does not copy repository rulesets, Actions policies, org secret access, or App installations. Complete the steps below in order so the new repository is not swept before it is configured.
+Creating a repository from `repo-template` copies `.github/workflows/*` and `OWNERS`, but GitHub does not copy repository rulesets, Actions policies, org secret access, or App installations. Complete the steps below before enrolling the repository in `repos.json`.
 
 ## Onboarding A Public Repository
 
 1. **Add `OWNERS` and caller workflows on `main` (and any active `release-*` branches).**
    - Add a valid root `OWNERS` file listing at least one `approver` (see [docs/owners.md](owners.md)).
-   - Copy `automation-nudge.yaml`, `owners-review-trigger.yaml`, and `retest.yaml` (plus `pr-gate.yaml` if the repository wants the `ready-for-pr` issue gate) from `examples/caller-workflows/`.
+   - Copy `automation-nudge.yaml`, `automation-sweep-nudge.yaml`, `owners-review-trigger.yaml`, and `retest.yaml` (plus `pr-gate.yaml` if the repository wants the `ready-for-pr` issue gate) from `examples/caller-workflows/`.
    - Update the bot actor names (`substrate-owners-bot[bot]` / `substrate-merge-bot[bot]`, or `substrate-plugins-owners-bot[bot]` / `substrate-plugins-merge-bot[bot]` in `agent-substrate-plugins`) and `ci_workflows` to match the repository.
    - If the repository has managed `release-*` branches, widen `push.branches` in `automation-nudge.yaml` to match its managed branch patterns, and cherry-pick `automation-nudge.yaml` and `owners-review-trigger.yaml` to all active `release-*` branches.
    - When updating an existing repository from an older `owners-review-trigger.yaml` (`if: false`), roll out the updated `owners-review-trigger.yaml` to `main` and all active `release-*` branches before enabling the `owners-review-trigger` `conclusion` filter in `automation-nudge.yaml`.
@@ -18,7 +18,7 @@ Creating a repository from `repo-template` copies `.github/workflows/*` and `OWN
      ```
 2. **Configure repository settings, Actions policy, and rulesets.**
    - Enable squash merge (and disable merge commits/rebase if enforcing `SQUASH` merge queue), enable auto-delete head branches, and enable GitHub's `SQUASH` merge queue on `main`.
-   - Add a repository Actions policy (`POST /repos/{owner}/{repo}/actions/policies`) allowing `schedule`, `pull_request_target`, `merge_group`, `workflow_run`, `issue_comment`, and `push` scoped strictly to `.github/workflows/automation-nudge.yaml` (plus `.github/workflows/pr-gate.yaml` only if used).
+   - Add a repository Actions policy (`POST /repos/{owner}/{repo}/actions/policies`) allowing `pull_request_target`, `merge_group`, `workflow_run`, `issue_comment`, and `push` scoped strictly to `.github/workflows/automation-nudge.yaml` (plus `.github/workflows/pr-gate.yaml` only if used). `automation-sweep-nudge.yaml` uses only `schedule` and does not need `pull_request_target`.
    - Enable `protect-main` and `require-owners` rulesets with `owners` pinned to the org's `owners-bot` numeric `integration_id` (and `DCO` pinned to `dco-2`'s `integration_id`). For repositories with `release-*` branches, add a config entry in [`agent-substrate/github-admin`](https://github.com/agent-substrate/github-admin) so per-branch `merge-queue-release-X.Y` and `require-owners` rulesets stay reconciled.
 3. **Enroll the repository in `repos.json` in `<org>/automation-runner`.**
    - Add the bare repository name under `repos` (use `{}` to inherit `default`, or override only the fields that differ, such as `branches`, `default_branch`, `auto_merge`, or `merge_method`).

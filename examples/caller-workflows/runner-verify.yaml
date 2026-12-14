@@ -103,8 +103,20 @@ jobs:
                   sys.exit(f"{name}: on triggers {sorted(on_cfg.keys()) if isinstance(on_cfg, dict) else on_cfg!r} must equal {sorted(want_triggers)}")
               if doc.get("permissions") != {}:
                   sys.exit(f"{name}: top-level permissions must be {{}}")
-              if want_run_name is not None and str(doc.get("run-name", "")).strip() != want_run_name:
+              if want_run_name is not None and doc.get("run-name") != want_run_name:
                   sys.exit(f"{name}: run-name {doc.get('run-name')!r} must equal {want_run_name!r}")
+              if name == "sweep.yaml":
+                  wd = on_cfg.get("workflow_dispatch")
+                  if not isinstance(wd, dict) or set(wd.keys()) != {"inputs"}:
+                      sys.exit(f"{name}: workflow_dispatch must declare only inputs")
+                  wd_inputs = wd.get("inputs")
+                  if not isinstance(wd_inputs, dict) or set(wd_inputs.keys()) != {"since"}:
+                      sys.exit(f"{name}: workflow_dispatch inputs must declare only 'since'")
+                  since_cfg = wd_inputs.get("since")
+                  if not isinstance(since_cfg, dict) or not set(since_cfg.keys()).issubset({"type", "default", "options", "description"}):
+                      sys.exit(f"{name}: unexpected keys in workflow_dispatch.inputs.since: {since_cfg!r}")
+                  if since_cfg.get("type") != "choice" or since_cfg.get("default") != "45m" or since_cfg.get("options") != ["45m", "0s"]:
+                      sys.exit(f"{name}: workflow_dispatch.inputs.since must be choice ['45m', '0s'] with default '45m'")
               jobs = doc.get("jobs", {})
               if len(jobs) != 1:
                   sys.exit(f"{name}: expected exactly one job")
@@ -127,7 +139,7 @@ jobs:
                   sys.exit(f"{name}:{jname}: uses must be pinned to a 40-char SHA")
               target, ref = uses.rsplit("@", 1)
               with_map = job.get("with", {})
-              if name == "sweep.yaml" and str(with_map.get("since", "")).strip() != want_sweep_since:
+              if name == "sweep.yaml" and with_map.get("since") != want_sweep_since:
                   sys.exit(f"{name}:{jname}: with.since {with_map.get('since')!r} must equal {want_sweep_since!r}")
               auto_repo = str(with_map.get("automation_repo", ""))
               binary_tag = str(with_map.get("binary_tag", ""))

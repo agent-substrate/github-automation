@@ -27,6 +27,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	gh "github.com/agent-substrate/github-automation/internal/github"
@@ -79,6 +80,11 @@ func Parse(data []byte) (Config, error) {
 	if strings.ContainsRune(text, '\r') {
 		return Config{}, errors.New("OWNERS file contains bare carriage return")
 	}
+	for _, r := range text {
+		if (unicode.IsControl(r) && r != '\n' && r != '\t') || unicode.In(r, unicode.Cf) {
+			return Config{}, errors.New("OWNERS file contains disallowed control or format character")
+		}
+	}
 
 	var (
 		cfg                Config
@@ -127,7 +133,7 @@ func Parse(data []byte) (Config, error) {
 		}
 		if indent == 0 && isDocMarker(trimmed, "...") {
 			if !isBlankOrComment(trimmed[3:]) {
-				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: unexpected content after ...", lineNum)
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: unexpected content after document end marker", lineNum)
 			}
 			seenDocEnd = true
 			continue
@@ -183,7 +189,7 @@ func Parse(data []byte) (Config, error) {
 				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: duplicate option %q", lineNum, key)
 			}
 			seenNoParent = true
-			rawBool := strings.TrimSpace(stripInlineComment(val))
+			rawBool := strings.Trim(stripInlineComment(val), " \t")
 			switch rawBool {
 			case "true":
 				cfg.Options.NoParentOwners = true
@@ -196,7 +202,6 @@ func Parse(data []byte) (Config, error) {
 		}
 
 		// Top-level mapping key (indent == 0).
-		section = sectionNone
 		sectionAllowsBlock = false
 		seqIndent = -1
 		optIndent = -1

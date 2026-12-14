@@ -17,8 +17,6 @@
 # owners-review-trigger conclusion check below.
 name: automation-nudge
 on:
-  schedule:
-    - cron: '17 7 * * *'
   pull_request_target:
     types: [opened, synchronize, reopened, closed, labeled, unlabeled, edited, ready_for_review, converted_to_draft]
   merge_group:
@@ -41,7 +39,6 @@ permissions: {}
 jobs:
   nudge:
     if: >-
-      github.event_name == 'schedule' ||
       github.event_name == 'merge_group' ||
       github.event_name == 'push' ||
       (github.actor != 'substrate-owners-bot[bot]' &&

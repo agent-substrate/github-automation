@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Reusable workflow that dispatches an untrusted reconcile hint to the org's
-# central automation-runner repo (reconcile.yaml on main) using an actions:write-only GitHub App.
+# Reusable workflow that dispatches an untrusted reconcile hint (or daily sweep
+# nudge on schedule) to the org's central automation-runner repo on main using
+# an actions:write-only GitHub App.
 name: nudge
 on:
   workflow_call:
@@ -62,7 +63,7 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: ${{ steps.cfg.outputs.runner_repo }}
           permission-actions: write
-      - name: Dispatch reconcile on automation-runner
+      - name: Dispatch automation-runner workflow
         env:
           GH_TOKEN: ${{ steps.nudge-token.outputs.token }}
           OWNER: ${{ github.repository_owner }}
@@ -168,8 +169,27 @@ jobs:
           }
           case "${EVENT_NAME}" in
             schedule)
-              recent="$(gh api "repos/${OWNER}/${RUNNER_REPO}/actions/workflows/sweep.yaml/runs?per_page=100" \
-                --jq 'any(.workflow_runs[]?; .display_title == "sweep (0s)" and (.status != "completed" or (.conclusion != "cancelled" and ((now - (.created_at | fromdateiso8601)) < 72000))))')"
+              # Stagger across enrolled repos to avoid simultaneous multi-repo dispatch races.
+              delay="$(( $(printf '%s/%s' "${OWNER}" "${REPO}" | cksum | awk '{print $1}') % 120 ))"
+              if [[ "${delay}" -gt 0 ]]; then
+                sleep "${delay}"
+              fi
+              recent=""
+              ok=0
+              for attempt in 1 2 3; do
+                if recent="$(gh api "repos/${OWNER}/${RUNNER_REPO}/actions/workflows/sweep.yaml/runs?per_page=100" \
+                  --jq 'any(.workflow_runs[]?; .display_title == "sweep (0s)" and (.status != "completed" or (.conclusion != "cancelled" and .conclusion != "skipped" and .conclusion != "startup_failure" and ((now - (.created_at | if type == "string" then (fromdateiso8601? // 0) else 0 end)) < 72000))))')"; then
+                  ok=1
+                  break
+                fi
+                if [[ "${attempt}" -lt 3 ]]; then
+                  sleep "$((attempt * 2))"
+                fi
+              done
+              if [[ "${ok}" -ne 1 ]]; then
+                >&2 echo "failed to check recent sweep.yaml runs after 3 attempts"
+                exit 1
+              fi
               if [[ "${recent}" == "true" ]]; then
                 echo "recent or active daily sweep (0s) exists, skipping"
                 printf -- '- Skipped daily `sweep (0s)`: a recent or active run already exists on [%s/%s](https://github.com/%s/%s/actions/workflows/sweep.yaml)\n' "${OWNER}" "${RUNNER_REPO}" "${OWNER}" "${RUNNER_REPO}" >> "${GITHUB_STEP_SUMMARY}"

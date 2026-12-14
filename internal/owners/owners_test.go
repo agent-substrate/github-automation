@@ -172,6 +172,26 @@ func TestParse(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "vertical tab around no_parent_owners rejected",
+			yaml:    "options:\n  no_parent_owners: \vtrue\napprovers:\n  - alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "nbsp around no_parent_owners rejected",
+			yaml:    "options:\n  no_parent_owners: true\u00a0\napprovers:\n  - alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "escape control char in comment rejected",
+			yaml:    "# ok\x1b[31m\napprovers:\n  - alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "bidi override in comment rejected",
+			yaml:    "# \u202ecomment\napprovers:\n  - alice\n",
+			wantErr: true,
+		},
+		{
 			name:    "no_parent_owners without approvers rejected",
 			yaml:    "options:\n  no_parent_owners: true\nreviewers:\n  - alice\n",
 			wantErr: true,
