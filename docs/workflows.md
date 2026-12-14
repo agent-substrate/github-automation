@@ -67,8 +67,10 @@ Reusable workflows live under `.github/workflows/`. Caller templates live under 
 - Keep `AUTOMATION_NUDGE_CLIENT_ID` and `AUTOMATION_NUDGE_PRIVATE_KEY` org secret visibility on `selected`, limited to active public repositories enrolled in `repos.json` (never `automation-runner`, `github-admin`, `github-automation`, unenrolled repositories, or private repositories). After adding or removing a repository in `repos.json`, sync both secrets from `repos.json` (requires `admin:org` or a token with org `Secrets: write`):
 
 ```bash
-hack/sync-nudge-secrets.sh --org agent-substrate --file /path/to/automation-runner/repos.json [--dry-run]
+hack/sync-nudge-secrets.sh --org agent-substrate --file /path/to/automation-runner/repos.json --tag <vX.Y.Z> [--dry-run]
 ```
+
+Pass `--bin <path>` instead of `--tag` on non-linux/amd64 hosts, or run `github-admin audit --org-config config/orgs/<org>.yaml --fix --dry-run=false` from [`agent-substrate/github-admin`](https://github.com/agent-substrate/github-admin).
 
 - `runner-config list --source=org` (used by `hack/sync-nudge-secrets.sh`) fails if any `enrolled` entry does not match an active public repository in the organization with exact casing, catching typos, archived leftovers, and renames before updating org secret visibility.
 - `owners-bot` and `merge-bot` can stay installed on `All repositories` without per-repo install clicks, relying on `repos.json`'s explicit opt-in allowlist and strict `CODEOWNERS` and rulesets on the infrastructure repositories (`automation-runner`, `github-admin`, `github-automation`). Installing both Apps on `selected` repositories enforces the same boundary at GitHub's layer as well, at the cost of updating each App installation when onboarding or offboarding a repository.
@@ -103,7 +105,7 @@ Other organizations such as `agent-substrate-plugins` reuse `agent-substrate/git
 
 - Create a separate org-admin-only `automation-runner` repository in that organization with the same rulesets, `owners-bot` and `merge-bot` environments, and workflows pinned to an `agent-substrate/github-automation` release commit.
 - Create dedicated `owners-bot`, `merge-bot`, and `nudge-bot` GitHub Apps for that organization. Never share App private keys across organizations.
-- Update the bot actor names in the organization's caller workflows and `repo-template` to match its own App slugs, and sync its `AUTOMATION_NUDGE_*` org secrets with `hack/sync-nudge-secrets.sh --org <org> --file <path/to/repos.json>`.
+- Update the bot actor names in the organization's caller workflows and `repo-template` to match its own App slugs, and sync its `AUTOMATION_NUDGE_*` org secrets with `github-admin audit --org-config config/orgs/<org>.yaml --fix --dry-run=false` or `hack/sync-nudge-secrets.sh --org <org> --file <path/to/repos.json> --tag <vX.Y.Z>`.
 - When upgrading, run `hack/release.sh bump-runner` (and `purge-runner-runs` when needed) once per organization's `automation-runner`.
 
 ## Triggers, Concurrency, And Sweeps
