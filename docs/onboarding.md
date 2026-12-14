@@ -38,7 +38,7 @@ Creating a repository from `repo-template` copies `.github/workflows/*` and `OWN
      ```bash
      go run ./cmd/github-admin audit --org-config config/orgs/<org>.yaml --fix --dry-run=false
      ```
-   - Alternatively, sync `AUTOMATION_NUDGE_CLIENT_ID` and `AUTOMATION_NUDGE_PRIVATE_KEY` directly with `hack/sync-nudge-secrets.sh` using a verified immutable release tag (linux/amd64) or a prebuilt `--bin`:
+   - Alternatively, sync `AUTOMATION_NUDGE_CLIENT_ID` and `AUTOMATION_NUDGE_PRIVATE_KEY` directly with `hack/sync-nudge-secrets.sh`, passing the `binary_tag` pinned in `<org>/automation-runner/.github/workflows/reconcile.yaml` (on linux/amd64) or a `--bin` binary built from that pinned tag on macOS/arm64 (`git checkout <vX.Y.Z> && go build -trimpath -o /tmp/github-automation ./cmd/github-automation`):
      ```bash
      hack/sync-nudge-secrets.sh --org <org> --file /path/to/automation-runner/repos.json --tag <vX.Y.Z> --dry-run
      hack/sync-nudge-secrets.sh --org <org> --file /path/to/automation-runner/repos.json --tag <vX.Y.Z>

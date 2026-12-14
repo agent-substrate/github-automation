@@ -70,7 +70,7 @@ Reusable workflows live under `.github/workflows/`. Caller templates live under 
 hack/sync-nudge-secrets.sh --org agent-substrate --file /path/to/automation-runner/repos.json --tag <vX.Y.Z> [--dry-run]
 ```
 
-Pass `--bin <path>` instead of `--tag` on non-linux/amd64 hosts, or run `github-admin audit --org-config config/orgs/<org>.yaml --fix --dry-run=false` from [`agent-substrate/github-admin`](https://github.com/agent-substrate/github-admin).
+Use the `binary_tag` pinned in `<org>/automation-runner/.github/workflows/reconcile.yaml`. On non-linux/amd64 hosts, build from that pinned tag and pass `--bin <path>`, or run `github-admin audit --org-config config/orgs/<org>.yaml --fix --dry-run=false` from [`agent-substrate/github-admin`](https://github.com/agent-substrate/github-admin).
 
 - `runner-config list --source=org` (used by `hack/sync-nudge-secrets.sh`) fails if any `enrolled` entry does not match an active public repository in the organization with exact casing, catching typos, archived leftovers, and renames before updating org secret visibility.
 - `owners-bot` and `merge-bot` can stay installed on `All repositories` without per-repo install clicks, relying on `repos.json`'s explicit opt-in allowlist and strict `CODEOWNERS` and rulesets on the infrastructure repositories (`automation-runner`, `github-admin`, `github-automation`). Installing both Apps on `selected` repositories enforces the same boundary at GitHub's layer as well, at the cost of updating each App installation when onboarding or offboarding a repository.

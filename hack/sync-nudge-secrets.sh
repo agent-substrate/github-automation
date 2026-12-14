@@ -115,10 +115,8 @@ download_verified_binary() {
 
   if command -v sha256sum >/dev/null 2>&1; then
     (cd "${TMPDIR_CLEANUP}" && sha256sum -c github-automation-linux-amd64.sha256 >/dev/null)
-  elif command -v shasum >/dev/null 2>&1; then
-    (cd "${TMPDIR_CLEANUP}" && shasum -a 256 -c github-automation-linux-amd64.sha256 >/dev/null)
   else
-    die "sha256sum or shasum is required to verify release binary"
+    die "sha256sum is required to verify release binary"
   fi
 
   chmod 0700 "${bin_path}"
@@ -168,6 +166,7 @@ main() {
     bin="${VERIFIED_BIN}"
   else
     [[ -f "${bin}" && -x "${bin}" ]] || die "--bin must be an executable regular file: ${bin}"
+    bin="$(cd "$(dirname -- "${bin}")" && pwd -P)/$(basename -- "${bin}")"
   fi
 
   local abs_file
@@ -210,6 +209,8 @@ main() {
     if [[ "${visibility}" != "selected" ]]; then
       die "org secret ${org}/${secret} has visibility ${visibility}, expected selected"
     fi
+  done
+  for secret in AUTOMATION_NUDGE_CLIENT_ID AUTOMATION_NUDGE_PRIVATE_KEY; do
     GH_TOKEN="${token}" gh api --method PUT "orgs/${org}/actions/secrets/${secret}/repositories" --input - <<<"${payload}"
   done
   printf 'updated=AUTOMATION_NUDGE_CLIENT_ID,AUTOMATION_NUDGE_PRIVATE_KEY\n'
