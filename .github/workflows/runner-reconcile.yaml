@@ -174,7 +174,7 @@ jobs:
           ok=0
           for attempt in 1 2 3; do
             if sweep_since="$(gh api "repos/${RUNNER_REPO}/actions/workflows/sweep.yaml/runs?per_page=100" \
-              --jq 'if any(.workflow_runs[]?; .status != "completed") then "" else ([.workflow_runs[]? | select(.conclusion != "cancelled" and .conclusion != "skipped" and .conclusion != "startup_failure") | (.created_at | if type == "string" then (fromdateiso8601? // empty) else empty end)] | max // 0) as $latest | (now - $latest) as $age | if $latest == 0 or $age >= 2700 then "0s" elif $age >= 1800 then "45m" else "" end end')"; then
+              --jq 'if any(.workflow_runs[]?; .status != "completed") then "" else ([.workflow_runs[]? | select(.conclusion != "cancelled" and .conclusion != "skipped" and .conclusion != "startup_failure") | (.created_at | if type == "string" then (fromdateiso8601? // empty) else empty end)] | max // 0) as $latest | (now - $latest) as $age | if $latest == 0 or $age >= 2400 then "0s" elif $age >= 1800 then "45m" else "" end end')"; then
               ok=1
               break
             fi
@@ -390,7 +390,7 @@ jobs:
           still_needed=""
           for attempt in 1 2 3; do
             if still_needed="$(gh api "repos/${RUNNER_REPO}/actions/workflows/sweep.yaml/runs?per_page=100" \
-              --jq 'if any(.workflow_runs[]?; .status != "completed") then "" else ([.workflow_runs[]? | select(.conclusion != "cancelled" and .conclusion != "skipped" and .conclusion != "startup_failure") | (.created_at | if type == "string" then (fromdateiso8601? // empty) else empty end)] | max // 0) as $latest | (now - $latest) as $age | if $latest == 0 or $age >= 2700 then "0s" elif $age >= 1800 then "45m" else "" end end')"; then
+              --jq 'if any(.workflow_runs[]?; .status != "completed") then "" else ([.workflow_runs[]? | select(.conclusion != "cancelled" and .conclusion != "skipped" and .conclusion != "startup_failure") | (.created_at | if type == "string" then (fromdateiso8601? // empty) else empty end)] | max // 0) as $latest | (now - $latest) as $age | if $latest == 0 or $age >= 2400 then "0s" elif $age >= 1800 then "45m" else "" end end')"; then
               break
             fi
             if [[ "${attempt}" -lt 3 ]]; then

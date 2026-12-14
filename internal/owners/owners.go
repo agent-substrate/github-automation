@@ -516,6 +516,9 @@ func IsRootOnlyPath(filePath string) bool {
 	if c == ".github" || strings.HasPrefix(c, ".github/") {
 		return true
 	}
+	if c == "OWNERS_ALIASES" || strings.HasPrefix(c, "OWNERS_ALIASES/") {
+		return true
+	}
 	segs := strings.Split(c, "/")
 	for i, seg := range segs {
 		if seg == "OWNERS" && !isIgnoredOwnersDir(strings.Join(segs[:i], "/")) {
@@ -695,15 +698,8 @@ func LoadFromSHA(ctx context.Context, r RepoReader, owner, repo, sha string, cha
 			if entry.Type == "tree" {
 				continue
 			}
-			if isOwnersAliasesEntryPath(entry.Path) {
-				clean, err := CleanPath(entry.Path)
-				if err != nil {
-					return nil, fmt.Errorf("invalid OWNERS_ALIASES tree path %q at %s: %w", entry.Path, sha, err)
-				}
-				if !isIgnoredOwnersDir(path.Dir(clean)) {
-					return nil, fmt.Errorf("OWNERS_ALIASES is not supported (%q at %s)", clean, sha)
-				}
-				continue
+			if isRootOwnersAliasesPath(entry.Path) {
+				return nil, fmt.Errorf("OWNERS_ALIASES is not supported (%q at %s)", entry.Path, sha)
 			}
 			if !isOwnersEntryPath(entry.Path) {
 				continue
@@ -732,15 +728,8 @@ func LoadFromSHA(ctx context.Context, r RepoReader, owner, repo, sha string, cha
 			if entry.Type == "tree" {
 				continue
 			}
-			if isOwnersAliasesEntryPath(entry.Path) {
-				clean, err := CleanPath(entry.Path)
-				if err != nil {
-					return nil, fmt.Errorf("invalid OWNERS_ALIASES tree path %q at %s: %w", entry.Path, sha, err)
-				}
-				if !isIgnoredOwnersDir(path.Dir(clean)) {
-					return nil, fmt.Errorf("OWNERS_ALIASES is not supported (%q at %s)", clean, sha)
-				}
-				continue
+			if isRootOwnersAliasesPath(entry.Path) {
+				return nil, fmt.Errorf("OWNERS_ALIASES is not supported (%q at %s)", entry.Path, sha)
 			}
 			if !isOwnersEntryPath(entry.Path) {
 				continue
@@ -848,12 +837,10 @@ func resolveTruncatedOwners(ctx context.Context, r RepoReader, owner, repo, root
 		if !exists {
 			continue
 		}
-		if aliasEntry, ok := entries["OWNERS_ALIASES"]; ok && aliasEntry.Type != "tree" {
-			aliasPath := "OWNERS_ALIASES"
-			if dir != "" {
-				aliasPath = dir + "/OWNERS_ALIASES"
+		if dir == "" {
+			if aliasEntry, ok := entries["OWNERS_ALIASES"]; ok && aliasEntry.Type != "tree" {
+				return nil, fmt.Errorf("OWNERS_ALIASES is not supported (\"OWNERS_ALIASES\" at %s)", rootSHA)
 			}
-			return nil, fmt.Errorf("OWNERS_ALIASES is not supported (%q at %s)", aliasPath, rootSHA)
 		}
 		entry, ok := entries["OWNERS"]
 		if !ok || entry.Type == "tree" {
@@ -871,8 +858,8 @@ func isOwnersEntryPath(p string) bool {
 	return path.Base(p) == "OWNERS"
 }
 
-func isOwnersAliasesEntryPath(p string) bool {
-	return path.Base(p) == "OWNERS_ALIASES"
+func isRootOwnersAliasesPath(p string) bool {
+	return p == "OWNERS_ALIASES"
 }
 
 // LoadFromLocalDir loads OWNERS files from a local directory tree for dry-run testing
@@ -900,7 +887,10 @@ func LoadFromLocalDir(rootDir string) (*Tree, error) {
 			if err != nil {
 				return err
 			}
-			return fmt.Errorf("OWNERS_ALIASES is not supported (%q)", filepath.ToSlash(rel))
+			if filepath.ToSlash(rel) == "OWNERS_ALIASES" {
+				return fmt.Errorf("OWNERS_ALIASES is not supported (%q)", filepath.ToSlash(rel))
+			}
+			return nil
 		}
 		if d.Name() != "OWNERS" {
 			return nil

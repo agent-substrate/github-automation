@@ -146,10 +146,12 @@ jobs:
               if len(jobs) != 1:
                   sys.exit(f"{name}: expected exactly one job")
               jname, job = next(iter(jobs.items()))
-              if want_job_perms is None:
-                  if "permissions" in job:
-                      sys.exit(f"{name}:{jname}: job-level permissions must not be set")
-              elif job.get("permissions") != want_job_perms:
+              if not isinstance(job, dict):
+                  sys.exit(f"{name}:{jname}: job must be a mapping")
+              want_job_keys = {"if", "uses", "with", "secrets"} | ({"permissions"} if want_job_perms is not None else set())
+              if set(job.keys()) != want_job_keys:
+                  sys.exit(f"{name}:{jname}: job keys {sorted(str(k) for k in job.keys())} must equal {sorted(want_job_keys)}")
+              if want_job_perms is not None and job.get("permissions") != want_job_perms:
                   sys.exit(f"{name}:{jname}: job-level permissions {job.get('permissions')!r} must equal {want_job_perms!r}")
               if job.get("secrets") != "inherit":
                   sys.exit(f"{name}:{jname}: secrets must be 'inherit'")
