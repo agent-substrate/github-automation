@@ -218,7 +218,7 @@ func TestRecordedEventReplay(t *testing.T) {
 	})
 
 	t.Run("runner-config validate, resolve, and list", func(t *testing.T) {
-		cfgPath := writeEvent("repos.json", `{"default":{"branches":"main"},"repos":{"env":{},"test-repo":{"branches":"main,release-*,!release-1.0"}}}`)
+		cfgPath := writeEvent("repos.json", `{"default":{"branches":"main"},"enrolled":{"env":{},"test-repo":{"branches":"main,release-*,!release-1.0"}}}`)
 		outFile := filepath.Join(t.TempDir(), "github_output")
 		var out, errBuf bytes.Buffer
 		if err := run(context.Background(), []string{"runner-config", "validate", "--file=" + cfgPath, "--self-repo=automation-runner"}, &out, &errBuf); err != nil {
@@ -251,7 +251,7 @@ func TestRecordedEventReplay(t *testing.T) {
 		if out.String() != "repos=[\"env\",\"test-repo\"]\nrepo_ids=[106,101]\nsince=45m\n" {
 			t.Fatalf("unexpected org list output: %q", out.String())
 		}
-		staleCfg := writeEvent("stale-repos.json", `{"default":{"branches":"main"},"repos":{"missing-repo":{}}}`)
+		staleCfg := writeEvent("stale-repos.json", `{"default":{"branches":"main"},"enrolled":{"missing-repo":{}}}`)
 		if err := run(context.Background(), []string{"runner-config", "list", "--file=" + staleCfg, "--self-repo=automation-runner", "--owner=agent-substrate", "--source=org"}, &out, &errBuf); err == nil {
 			t.Fatal("expected error for missing enrolled repo with --source=org")
 		}

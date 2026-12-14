@@ -103,11 +103,11 @@ GitHub attaches Check Runs to `(commit_sha, check_name)` instead of `(PR, base_r
 
 On public repositories, GitHub automatically disables `on: schedule` workflows after 60 days without git commits (`disabled_inactivity`), disabling the entire workflow file (including any `workflow_dispatch` or PR triggers in that file). Both `automation-runner` and target repositories avoid this:
 
-- `automation-runner/sweep.yaml` is `workflow_dispatch`-only (no `on: schedule`), so it never becomes `disabled_inactivity`.
+- `automation-runner/sweep.yaml` is `workflow_dispatch`-only (no `on: schedule`, `concurrency: { group: sweep-${{ inputs.since }}, cancel-in-progress: false }`), so it never becomes `disabled_inactivity` and burst dispatches collapse before minting tokens without cancelling `reconcile.yaml` runs.
 - Daily full `0s` sweeps are driven by a separate `automation-sweep-nudge.yaml` (`17 7 * * *`) workflow on enrolled repositories, kept separate from `automation-nudge.yaml` so 60-day inactivity on a dormant repo only pauses its daily cron without disabling PR, review, comment, or `merge_group` nudges. `nudge.yaml` staggers per repo and deduplicates to one `sweep (0s)` per 20 hours, so daily sweeps stay active as long as any enrolled repository receives a commit within 60 days.
-- Incremental `45m` sweeps are checked in `runner-reconcile.yaml`'s `resolve` job (`permissions: { actions: read }`, zero secrets) and dispatched by the isolated zero-secret `sweep-fallback` job (`permissions: { actions: write }`, while `owners-check` and `merge-queue` keep `permissions: {}`) only when no active or recent (<30m) `sweep.yaml` run exists.
+- Catch-up sweeps on PR activity are checked in `runner-reconcile.yaml`'s `resolve` job (`permissions: { actions: read }`, zero secrets) and dispatched by the isolated zero-secret `sweep-fallback` job (`permissions: { actions: write }`, while `owners-check` and `merge-queue` explicitly set `permissions: {}`) when no active or recent (<30m) `sweep.yaml` run exists (`since=45m` for 30-45m staleness, `since=0s` after >45m quiet periods).
 
-If every enrolled repository in an organization goes 60 days without a commit, daily sweeps pause until a commit arrives, while PR events on any enrolled repository continue firing `automation-nudge.yaml` and triggering incremental catch-up sweeps via `sweep-fallback`.
+If every enrolled repository in an organization goes 60 days without a commit, daily sweeps pause until a commit arrives, while PR events on any enrolled repository continue firing `automation-nudge.yaml` and triggering catch-up sweeps via `sweep-fallback`.
 
 ### 8. Single-Maintainer Edits On Another Author's PR
 

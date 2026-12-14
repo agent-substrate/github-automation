@@ -22,7 +22,7 @@ import (
 
 func TestParseAndSelectRepos(t *testing.T) {
 	cfg, err := Parse([]byte(`{
-		"repos": {
+		"enrolled": {
 			"inherited-repo": {},
 			"test-repo": {"branches": "main,release-*,!release-1.0"},
 			"auto-repo": {"default_branch": "trunk", "auto_merge": false, "merge_method": "REBASE"}
@@ -35,13 +35,13 @@ func TestParseAndSelectRepos(t *testing.T) {
 	if cfg.Default.Branches != "main" || cfg.Default.DefaultBranch != "develop" || !cfg.Default.AutoMerge || cfg.Default.MergeMethod != "MERGE" {
 		t.Fatalf("unexpected default config: %+v", cfg.Default)
 	}
-	if got := cfg.Repos["inherited-repo"]; got != cfg.Default {
+	if got := cfg.Enrolled["inherited-repo"]; got != cfg.Default {
 		t.Fatalf("expected {} to inherit default %+v, got %+v", cfg.Default, got)
 	}
-	if got := cfg.Repos["test-repo"]; got.Branches != "main,release-*,!release-1.0" || got.DefaultBranch != "develop" || !got.AutoMerge || got.MergeMethod != "MERGE" {
+	if got := cfg.Enrolled["test-repo"]; got.Branches != "main,release-*,!release-1.0" || got.DefaultBranch != "develop" || !got.AutoMerge || got.MergeMethod != "MERGE" {
 		t.Fatalf("unexpected test-repo partial override: %+v", got)
 	}
-	if got := cfg.Repos["auto-repo"]; got.Branches != "main" || got.DefaultBranch != "trunk" || got.AutoMerge || got.MergeMethod != "REBASE" {
+	if got := cfg.Enrolled["auto-repo"]; got.Branches != "main" || got.DefaultBranch != "trunk" || got.AutoMerge || got.MergeMethod != "REBASE" {
 		t.Fatalf("unexpected auto-repo partial override: %+v", got)
 	}
 
@@ -62,9 +62,9 @@ func TestParseAndSelectRepos(t *testing.T) {
 		t.Fatalf("unexpected selected repos: %v", selected)
 	}
 
-	minimal, err := Parse([]byte(`{"default": {"branches": "main"}, "repos": {}}`), "automation-runner")
+	minimal, err := Parse([]byte(`{"default": {"branches": "main"}, "enrolled": {}}`), "automation-runner")
 	if err != nil {
-		t.Fatalf("expected empty repos map to succeed: %v", err)
+		t.Fatalf("expected empty enrolled map to succeed: %v", err)
 	}
 	if minimal.Default.DefaultBranch != "main" || minimal.Default.AutoMerge || minimal.Default.MergeMethod != "SQUASH" {
 		t.Fatalf("unexpected minimal defaults: %+v", minimal.Default)
@@ -75,7 +75,7 @@ func TestParseAndSelectRepos(t *testing.T) {
 	}
 
 	if _, err := SelectRepos(cfg, "automation-runner", []string{"Test-Repo"}); err == nil {
-		t.Fatal("expected error for candidate casing mismatch with repos entry")
+		t.Fatal("expected error for candidate casing mismatch with enrolled entry")
 	}
 	if _, err := SelectRepos(cfg, "automation-runner", []string{"dup", "Dup"}); err == nil {
 		t.Fatal("expected error for duplicate candidate repositories")
@@ -100,52 +100,53 @@ func TestParseAndSelectRepos(t *testing.T) {
 		{"null root", `null`},
 		{"array root", `[]`},
 		{"empty root missing default", `{}`},
-		{"missing repos", `{"default": {"branches": "main"}}`},
+		{"missing enrolled", `{"default": {"branches": "main"}}`},
+		{"legacy repos key rejected", `{"default": {"branches": "main"}, "repos": {"r": {"branches": "main"}}}`},
 		{"legacy flat map", `{"r": {"branches": "main"}}`},
-		{"trailing token", `{"default": {"branches": "main"}, "repos": {}} {}`},
-		{"null default", `{"default": null, "repos": {}}`},
-		{"case-folded default", `{"Default": {"branches": "main"}, "repos": {}}`},
-		{"duplicate top-level key", `{"default": {"branches": "main"}, "default": {"branches": "main"}, "repos": {}}`},
-		{"unknown top-level key", `{"default": {"branches": "main"}, "repos": {}, "extra": {}}`},
-		{"legacy exclude rejected", `{"default": {"branches": "main"}, "exclude": ["substrate"], "repos": {}}`},
-		{"null repos", `{"default": {"branches": "main"}, "repos": null}`},
-		{"array repos", `{"default": {"branches": "main"}, "repos": []}`},
-		{"null entry", `{"default": {"branches": "main"}, "repos": {"r": null}}`},
-		{"unknown field", `{"default": {"branches": "main", "extra": 1}, "repos": {}}`},
-		{"missing default branches", `{"default": {}, "repos": {}}`},
-		{"blank branches", `{"default": {"branches": "   "}, "repos": {}}`},
-		{"blank repo branches", `{"default": {"branches": "main"}, "repos": {"r": {"branches": "   "}}}`},
-		{"newline branches", `{"default": {"branches": "main\n"}, "repos": {}}`},
-		{"invalid branch glob", `{"default": {"branches": "[unclosed"}, "repos": {}}`},
-		{"exclude-only branches", `{"default": {"branches": "!release-1.0"}, "repos": {}}`},
-		{"empty branch element", `{"default": {"branches": "main,"}, "repos": {}}`},
-		{"empty default_branch", `{"default": {"branches": "main", "default_branch": ""}, "repos": {}}`},
-		{"whitespace default_branch", `{"default": {"branches": "main", "default_branch": "main branch"}, "repos": {}}`},
-		{"invalid merge_method", `{"default": {"branches": "main", "merge_method": "FAST"}, "repos": {}}`},
-		{"empty merge_method", `{"default": {"branches": "main", "merge_method": ""}, "repos": {}}`},
-		{"self repo in repos", `{"default": {"branches": "main"}, "repos": {"automation-runner": {}}}`},
-		{"self repo mixed case", `{"default": {"branches": "main"}, "repos": {"Automation-Runner": {}}}`},
-		{"github-admin in repos", `{"default": {"branches": "main"}, "repos": {"github-admin": {}}}`},
-		{"github-admin mixed case", `{"default": {"branches": "main"}, "repos": {"GitHub-Admin": {}}}`},
-		{"github-automation in repos", `{"default": {"branches": "main"}, "repos": {"github-automation": {}}}`},
-		{"dot repo", `{"default": {"branches": "main"}, "repos": {".": {}}}`},
-		{"dotdot repo", `{"default": {"branches": "main"}, "repos": {"..": {}}}`},
-		{"newline repo", `{"default": {"branches": "main"}, "repos": {"r\n": {}}}`},
-		{"slash repo", `{"default": {"branches": "main"}, "repos": {"o/r": {}}}`},
-		{"duplicate repo", `{"default": {"branches": "main"}, "repos": {"r": {}, "r": {}}}`},
-		{"case-conflicting repo", `{"default": {"branches": "main"}, "repos": {"Repo": {}, "repo": {}}}`},
-		{"duplicate inner key", `{"default": {"branches": "main", "branches": "release-*"}, "repos": {}}`},
-		{"case-folded inner key", `{"default": {"Branches": "main"}, "repos": {}}`},
-		{"shadowed case-folded inner key", `{"default": {"branches": "main", "BRANCHES": "release-*"}, "repos": {}}`},
-		{"explicit null default_branch", `{"default": {"branches": "main", "default_branch": null}, "repos": {}}`},
-		{"explicit null auto_merge", `{"default": {"branches": "main", "auto_merge": null}, "repos": {}}`},
-		{"explicit null merge_method", `{"default": {"branches": "main", "merge_method": null}, "repos": {}}`},
-		{"explicit null repo branches", `{"default": {"branches": "main"}, "repos": {"r": {"branches": null}}}`},
-		{"default_branch with refs prefix", `{"default": {"branches": "main", "default_branch": "refs/heads/main"}, "repos": {}}`},
-		{"escape control char in branches", "{\"default\": {\"branches\": \"main\\u001b\"}, \"repos\": {}}"},
-		{"del control char in branches", "{\"default\": {\"branches\": \"main\\u007f\"}, \"repos\": {}}"},
-		{"bidi override in branches", "{\"default\": {\"branches\": \"main\\u202e\"}, \"repos\": {}}"},
-		{"nested object field", `{"default": {"branches": {}}, "repos": {}}`},
+		{"trailing token", `{"default": {"branches": "main"}, "enrolled": {}} {}`},
+		{"null default", `{"default": null, "enrolled": {}}`},
+		{"case-folded default", `{"Default": {"branches": "main"}, "enrolled": {}}`},
+		{"duplicate top-level key", `{"default": {"branches": "main"}, "default": {"branches": "main"}, "enrolled": {}}`},
+		{"unknown top-level key", `{"default": {"branches": "main"}, "enrolled": {}, "extra": {}}`},
+		{"legacy exclude rejected", `{"default": {"branches": "main"}, "exclude": ["substrate"], "enrolled": {}}`},
+		{"null enrolled", `{"default": {"branches": "main"}, "enrolled": null}`},
+		{"array enrolled", `{"default": {"branches": "main"}, "enrolled": []}`},
+		{"null entry", `{"default": {"branches": "main"}, "enrolled": {"r": null}}`},
+		{"unknown field", `{"default": {"branches": "main", "extra": 1}, "enrolled": {}}`},
+		{"missing default branches", `{"default": {}, "enrolled": {}}`},
+		{"blank branches", `{"default": {"branches": "   "}, "enrolled": {}}`},
+		{"blank repo branches", `{"default": {"branches": "main"}, "enrolled": {"r": {"branches": "   "}}}`},
+		{"newline branches", `{"default": {"branches": "main\n"}, "enrolled": {}}`},
+		{"invalid branch glob", `{"default": {"branches": "[unclosed"}, "enrolled": {}}`},
+		{"exclude-only branches", `{"default": {"branches": "!release-1.0"}, "enrolled": {}}`},
+		{"empty branch element", `{"default": {"branches": "main,"}, "enrolled": {}}`},
+		{"empty default_branch", `{"default": {"branches": "main", "default_branch": ""}, "enrolled": {}}`},
+		{"whitespace default_branch", `{"default": {"branches": "main", "default_branch": "main branch"}, "enrolled": {}}`},
+		{"invalid merge_method", `{"default": {"branches": "main", "merge_method": "FAST"}, "enrolled": {}}`},
+		{"empty merge_method", `{"default": {"branches": "main", "merge_method": ""}, "enrolled": {}}`},
+		{"self repo in enrolled", `{"default": {"branches": "main"}, "enrolled": {"automation-runner": {}}}`},
+		{"self repo mixed case", `{"default": {"branches": "main"}, "enrolled": {"Automation-Runner": {}}}`},
+		{"github-admin in enrolled", `{"default": {"branches": "main"}, "enrolled": {"github-admin": {}}}`},
+		{"github-admin mixed case", `{"default": {"branches": "main"}, "enrolled": {"GitHub-Admin": {}}}`},
+		{"github-automation in enrolled", `{"default": {"branches": "main"}, "enrolled": {"github-automation": {}}}`},
+		{"dot repo", `{"default": {"branches": "main"}, "enrolled": {".": {}}}`},
+		{"dotdot repo", `{"default": {"branches": "main"}, "enrolled": {"..": {}}}`},
+		{"newline repo", `{"default": {"branches": "main"}, "enrolled": {"r\n": {}}}`},
+		{"slash repo", `{"default": {"branches": "main"}, "enrolled": {"o/r": {}}}`},
+		{"duplicate repo", `{"default": {"branches": "main"}, "enrolled": {"r": {}, "r": {}}}`},
+		{"case-conflicting repo", `{"default": {"branches": "main"}, "enrolled": {"Repo": {}, "repo": {}}}`},
+		{"duplicate inner key", `{"default": {"branches": "main", "branches": "release-*"}, "enrolled": {}}`},
+		{"case-folded inner key", `{"default": {"Branches": "main"}, "enrolled": {}}`},
+		{"shadowed case-folded inner key", `{"default": {"branches": "main", "BRANCHES": "release-*"}, "enrolled": {}}`},
+		{"explicit null default_branch", `{"default": {"branches": "main", "default_branch": null}, "enrolled": {}}`},
+		{"explicit null auto_merge", `{"default": {"branches": "main", "auto_merge": null}, "enrolled": {}}`},
+		{"explicit null merge_method", `{"default": {"branches": "main", "merge_method": null}, "enrolled": {}}`},
+		{"explicit null repo branches", `{"default": {"branches": "main"}, "enrolled": {"r": {"branches": null}}}`},
+		{"default_branch with refs prefix", `{"default": {"branches": "main", "default_branch": "refs/heads/main"}, "enrolled": {}}`},
+		{"escape control char in branches", "{\"default\": {\"branches\": \"main\\u001b\"}, \"enrolled\": {}}"},
+		{"del control char in branches", "{\"default\": {\"branches\": \"main\\u007f\"}, \"enrolled\": {}}"},
+		{"bidi override in branches", "{\"default\": {\"branches\": \"main\\u202e\"}, \"enrolled\": {}}"},
+		{"nested object field", `{"default": {"branches": {}}, "enrolled": {}}`},
 	}
 	for _, tc := range invalid {
 		t.Run(tc.name, func(t *testing.T) {
@@ -159,7 +160,7 @@ func TestParseAndSelectRepos(t *testing.T) {
 func TestResolve(t *testing.T) {
 	cfg, err := Parse([]byte(`{
 		"default": {"branches": "main"},
-		"repos": {
+		"enrolled": {
 			"test-repo": {"branches": "main,release-*"},
 			"Other-Repo": {}
 		}

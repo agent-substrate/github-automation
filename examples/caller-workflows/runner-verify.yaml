@@ -89,15 +89,38 @@ jobs:
           expr_close = "}}"
           want_sweep_run_name = "sweep (" + expr_open + " inputs.since " + expr_close + ")"
           want_sweep_since = expr_open + " inputs.since " + expr_close
+          want_sweep_concurrency = {
+              "group": "sweep-" + expr_open + " inputs.since " + expr_close,
+              "cancel-in-progress": False,
+          }
+          want_reconcile_passthrough = {
+              k: expr_open + " inputs." + k + " " + expr_close
+              for k in ("mode", "repo", "head_sha", "pr", "comment_id", "base_ref", "merge_group_head")
+          }
           expected = {
-              "reconcile.yaml": (".github/workflows/runner-reconcile.yaml", {"workflow_dispatch"}, {"actions": "write"}, None),
-              "sweep.yaml": (".github/workflows/runner-sweep.yaml", {"workflow_dispatch"}, None, want_sweep_run_name),
+              "reconcile.yaml": (
+                  ".github/workflows/runner-reconcile.yaml",
+                  {"workflow_dispatch"},
+                  {"actions": "write"},
+                  None,
+                  {"name", "on", "permissions", "jobs"},
+              ),
+              "sweep.yaml": (
+                  ".github/workflows/runner-sweep.yaml",
+                  {"workflow_dispatch"},
+                  None,
+                  want_sweep_run_name,
+                  {"name", "run-name", "on", "permissions", "concurrency", "jobs"},
+              ),
           }
           seen = None
-          for name, (rel_wf, want_triggers, want_job_perms, want_run_name) in expected.items():
+          for name, (rel_wf, want_triggers, want_job_perms, want_run_name, want_top_keys) in expected.items():
               doc = load_strict(wf_dir / name)
               if True in doc and "on" in doc:
                   sys.exit(f"{name}: duplicate 'on' trigger key (both unquoted on: and quoted \"on\":)")
+              norm_top_keys = {"on" if k is True else k for k in doc.keys()}
+              if norm_top_keys != want_top_keys:
+                  sys.exit(f"{name}: top-level keys {sorted(str(k) for k in norm_top_keys)} must equal {sorted(want_top_keys)}")
               on_cfg = doc.get(True, doc.get("on"))
               if not isinstance(on_cfg, dict) or set(on_cfg.keys()) != want_triggers:
                   sys.exit(f"{name}: on triggers {sorted(on_cfg.keys()) if isinstance(on_cfg, dict) else on_cfg!r} must equal {sorted(want_triggers)}")
@@ -106,6 +129,8 @@ jobs:
               if want_run_name is not None and doc.get("run-name") != want_run_name:
                   sys.exit(f"{name}: run-name {doc.get('run-name')!r} must equal {want_run_name!r}")
               if name == "sweep.yaml":
+                  if doc.get("concurrency") != want_sweep_concurrency:
+                      sys.exit(f"{name}: concurrency {doc.get('concurrency')!r} must equal {want_sweep_concurrency!r}")
                   wd = on_cfg.get("workflow_dispatch")
                   if not isinstance(wd, dict) or set(wd.keys()) != {"inputs"}:
                       sys.exit(f"{name}: workflow_dispatch must declare only inputs")
@@ -139,8 +164,22 @@ jobs:
                   sys.exit(f"{name}:{jname}: uses must be pinned to a 40-char SHA")
               target, ref = uses.rsplit("@", 1)
               with_map = job.get("with", {})
-              if name == "sweep.yaml" and with_map.get("since") != want_sweep_since:
-                  sys.exit(f"{name}:{jname}: with.since {with_map.get('since')!r} must equal {want_sweep_since!r}")
+              if not isinstance(with_map, dict):
+                  sys.exit(f"{name}:{jname}: with must be a mapping")
+              common_with_keys = {"automation_repo", "binary_tag", "binary_sha256", "owners_app_id"}
+              if name == "reconcile.yaml":
+                  want_with_keys = common_with_keys | set(want_reconcile_passthrough.keys())
+                  if set(with_map.keys()) != want_with_keys:
+                      sys.exit(f"{name}:{jname}: with keys {sorted(with_map.keys())} must equal {sorted(want_with_keys)}")
+                  for k, want_v in want_reconcile_passthrough.items():
+                      if with_map.get(k) != want_v:
+                          sys.exit(f"{name}:{jname}: with.{k} {with_map.get(k)!r} must equal {want_v!r}")
+              elif name == "sweep.yaml":
+                  want_with_keys = common_with_keys | {"since"}
+                  if set(with_map.keys()) != want_with_keys:
+                      sys.exit(f"{name}:{jname}: with keys {sorted(with_map.keys())} must equal {sorted(want_with_keys)}")
+                  if with_map.get("since") != want_sweep_since:
+                      sys.exit(f"{name}:{jname}: with.since {with_map.get('since')!r} must equal {want_sweep_since!r}")
               auto_repo = str(with_map.get("automation_repo", ""))
               binary_tag = str(with_map.get("binary_tag", ""))
               binary_sha256 = str(with_map.get("binary_sha256", ""))

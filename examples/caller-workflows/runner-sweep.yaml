@@ -30,6 +30,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: sweep-${{ inputs.since }}
+  cancel-in-progress: false
+
 jobs:
   sweep:
     if: github.ref == 'refs/heads/main' && github.run_attempt == 1

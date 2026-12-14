@@ -81,7 +81,7 @@ func Parse(data []byte) (Config, error) {
 		return Config{}, errors.New("OWNERS file contains bare carriage return")
 	}
 	for _, r := range text {
-		if (unicode.IsControl(r) && r != '\n' && r != '\t') || unicode.In(r, unicode.Cf) {
+		if (unicode.IsControl(r) && r != '\n' && r != '\t') || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
 			return Config{}, errors.New("OWNERS file contains disallowed control or format character")
 		}
 	}
@@ -152,6 +152,9 @@ func Parse(data []byte) (Config, error) {
 			}
 			if len(trimmed) == 1 {
 				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: empty list item", lineNum)
+			}
+			if trimmed[1] == '\t' {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: tab after '-' is not allowed", lineNum)
 			}
 			handle, err := parseScalarHandle(trimmed[1:])
 			if err != nil {
@@ -331,7 +334,14 @@ func parseScalarHandle(raw string) (string, error) {
 	if val == "" {
 		return "", errors.New("empty list item")
 	}
+	if isYAMLNull(val) {
+		return "", fmt.Errorf("unquoted null value %q is not allowed", val)
+	}
 	return val, nil
+}
+
+func isYAMLNull(s string) bool {
+	return s == "null" || s == "Null" || s == "NULL" || s == "~"
 }
 
 func parseFlowHandles(raw string) ([]string, error) {
@@ -373,6 +383,9 @@ func parseFlowHandles(raw string) ([]string, error) {
 			val = strings.TrimRight(raw[start:i], " \t")
 			if val == "" {
 				return nil, errors.New("empty entry in flow sequence")
+			}
+			if isYAMLNull(val) {
+				return nil, fmt.Errorf("unquoted null value %q in flow sequence is not allowed", val)
 			}
 		}
 		out = append(out, val)
@@ -679,7 +692,20 @@ func LoadFromSHA(ctx context.Context, r RepoReader, owner, repo, sha string, cha
 		}
 		ownersInTree := make(map[string]struct{}, len(candidates))
 		for _, entry := range entries {
-			if entry.Type == "tree" || !isOwnersEntryPath(entry.Path) {
+			if entry.Type == "tree" {
+				continue
+			}
+			if isOwnersAliasesEntryPath(entry.Path) {
+				clean, err := CleanPath(entry.Path)
+				if err != nil {
+					return nil, fmt.Errorf("invalid OWNERS_ALIASES tree path %q at %s: %w", entry.Path, sha, err)
+				}
+				if !isIgnoredOwnersDir(path.Dir(clean)) {
+					return nil, fmt.Errorf("OWNERS_ALIASES is not supported (%q at %s)", clean, sha)
+				}
+				continue
+			}
+			if !isOwnersEntryPath(entry.Path) {
 				continue
 			}
 			approx := strings.TrimLeft(path.Clean(entry.Path), "/")
@@ -703,7 +729,20 @@ func LoadFromSHA(ctx context.Context, r RepoReader, owner, repo, sha string, cha
 	default:
 		ownersInTree := make(map[string]struct{})
 		for _, entry := range entries {
-			if entry.Type == "tree" || !isOwnersEntryPath(entry.Path) {
+			if entry.Type == "tree" {
+				continue
+			}
+			if isOwnersAliasesEntryPath(entry.Path) {
+				clean, err := CleanPath(entry.Path)
+				if err != nil {
+					return nil, fmt.Errorf("invalid OWNERS_ALIASES tree path %q at %s: %w", entry.Path, sha, err)
+				}
+				if !isIgnoredOwnersDir(path.Dir(clean)) {
+					return nil, fmt.Errorf("OWNERS_ALIASES is not supported (%q at %s)", clean, sha)
+				}
+				continue
+			}
+			if !isOwnersEntryPath(entry.Path) {
 				continue
 			}
 			clean, err := CleanPath(entry.Path)
@@ -809,6 +848,13 @@ func resolveTruncatedOwners(ctx context.Context, r RepoReader, owner, repo, root
 		if !exists {
 			continue
 		}
+		if aliasEntry, ok := entries["OWNERS_ALIASES"]; ok && aliasEntry.Type != "tree" {
+			aliasPath := "OWNERS_ALIASES"
+			if dir != "" {
+				aliasPath = dir + "/OWNERS_ALIASES"
+			}
+			return nil, fmt.Errorf("OWNERS_ALIASES is not supported (%q at %s)", aliasPath, rootSHA)
+		}
 		entry, ok := entries["OWNERS"]
 		if !ok || entry.Type == "tree" {
 			continue
@@ -823,6 +869,10 @@ func resolveTruncatedOwners(ctx context.Context, r RepoReader, owner, repo, root
 
 func isOwnersEntryPath(p string) bool {
 	return path.Base(p) == "OWNERS"
+}
+
+func isOwnersAliasesEntryPath(p string) bool {
+	return path.Base(p) == "OWNERS_ALIASES"
 }
 
 // LoadFromLocalDir loads OWNERS files from a local directory tree for dry-run testing
@@ -844,6 +894,13 @@ func LoadFromLocalDir(rootDir string) (*Tree, error) {
 				return filepath.SkipDir
 			}
 			return nil
+		}
+		if d.Name() == "OWNERS_ALIASES" {
+			rel, err := filepath.Rel(rootDir, p)
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("OWNERS_ALIASES is not supported (%q)", filepath.ToSlash(rel))
 		}
 		if d.Name() != "OWNERS" {
 			return nil

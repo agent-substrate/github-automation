@@ -44,9 +44,9 @@ var reservedRepos = []string{
 
 // Config holds validated automation-runner defaults and enrolled repositories.
 type Config struct {
-	Default    RepoConfig
-	Repos      map[string]RepoConfig
-	reposLower map[string]string
+	Default       RepoConfig
+	Enrolled      map[string]RepoConfig
+	enrolledLower map[string]string
 }
 
 // RepoConfig holds validated automation settings for one repository or the org default.
@@ -116,11 +116,11 @@ func Parse(data []byte, selfRepo string) (*Config, error) {
 	}
 
 	var (
-		rawDefault *rawRepoConfig
-		rawRepos   map[string]*rawRepoConfig
-		reposLower map[string]string
-		hasDefault bool
-		hasRepos   bool
+		rawDefault    *rawRepoConfig
+		rawEnrolled   map[string]*rawRepoConfig
+		enrolledLower map[string]string
+		hasDefault    bool
+		hasEnrolled   bool
 	)
 	seenTop := make(map[string]struct{}, 2)
 	for dec.More() {
@@ -146,14 +146,14 @@ func Parse(data []byte, selfRepo string) (*Config, error) {
 			}
 			rawDefault = raw
 			hasDefault = true
-		case "repos":
-			repos, lowerMap, err := decodeRawRepoMap(dec, selfRepo)
+		case "enrolled":
+			enrolled, lowerMap, err := decodeRawRepoMap(dec, selfRepo)
 			if err != nil {
-				return nil, fmt.Errorf("repos: %w", err)
+				return nil, fmt.Errorf("enrolled: %w", err)
 			}
-			rawRepos = repos
-			reposLower = lowerMap
-			hasRepos = true
+			rawEnrolled = enrolled
+			enrolledLower = lowerMap
+			hasEnrolled = true
 		default:
 			return nil, fmt.Errorf("unknown top-level key %q", field)
 		}
@@ -172,33 +172,33 @@ func Parse(data []byte, selfRepo string) (*Config, error) {
 	if !hasDefault {
 		return nil, errors.New("default is required")
 	}
-	if !hasRepos {
-		return nil, errors.New("repos is required")
+	if !hasEnrolled {
+		return nil, errors.New("enrolled is required")
 	}
 	def, err := validateDefaultConfig(rawDefault)
 	if err != nil {
 		return nil, fmt.Errorf("default: %w", err)
 	}
 
-	names := make([]string, 0, len(rawRepos))
-	for name := range rawRepos {
+	names := make([]string, 0, len(rawEnrolled))
+	for name := range rawEnrolled {
 		names = append(names, name)
 	}
 	slices.Sort(names)
 
-	resolvedRepos := make(map[string]RepoConfig, len(rawRepos))
+	resolvedEnrolled := make(map[string]RepoConfig, len(rawEnrolled))
 	for _, repo := range names {
-		rc, err := validateRepoOverride(rawRepos[repo], def)
+		rc, err := validateRepoOverride(rawEnrolled[repo], def)
 		if err != nil {
-			return nil, fmt.Errorf("repos: repository %q: %w", repo, err)
+			return nil, fmt.Errorf("enrolled: repository %q: %w", repo, err)
 		}
-		resolvedRepos[repo] = rc
+		resolvedEnrolled[repo] = rc
 	}
 
 	return &Config{
-		Default:    def,
-		Repos:      resolvedRepos,
-		reposLower: reposLower,
+		Default:       def,
+		Enrolled:      resolvedEnrolled,
+		enrolledLower: enrolledLower,
 	}, nil
 }
 
@@ -406,12 +406,12 @@ func SelectRepos(cfg *Config, selfRepo string, candidates []string) ([]string, e
 		if isReservedRepo(name, selfRepo) {
 			continue
 		}
-		canonical, ok := cfg.reposLower[lower]
+		canonical, ok := cfg.enrolledLower[lower]
 		if !ok {
 			continue
 		}
 		if name != canonical {
-			return nil, fmt.Errorf("repository %q casing does not match repos entry %q", name, canonical)
+			return nil, fmt.Errorf("repository %q casing does not match enrolled entry %q", name, canonical)
 		}
 		selected = append(selected, name)
 	}
@@ -419,14 +419,14 @@ func SelectRepos(cfg *Config, selfRepo string, candidates []string) ([]string, e
 	return selected, nil
 }
 
-// VerifyConfiguredReposPresent fails if any enrolled repos entry does not match a candidate repository.
+// VerifyConfiguredReposPresent fails if any enrolled entry does not match a candidate repository.
 func VerifyConfiguredReposPresent(cfg *Config, candidates []string) error {
 	present := make(map[string]struct{}, len(candidates))
 	for _, name := range candidates {
 		present[name] = struct{}{}
 	}
-	repos := make([]string, 0, len(cfg.Repos))
-	for name := range cfg.Repos {
+	repos := make([]string, 0, len(cfg.Enrolled))
+	for name := range cfg.Enrolled {
 		repos = append(repos, name)
 	}
 	slices.Sort(repos)
@@ -447,14 +447,14 @@ func Resolve(cfg *Config, selfRepo string, in DispatchInput) (ResolvedDispatch, 
 		return ResolvedDispatch{}, errors.New("repository is not enrolled")
 	}
 	repoKey := strings.ToLower(in.Repo)
-	canonical, ok := cfg.reposLower[repoKey]
+	canonical, ok := cfg.enrolledLower[repoKey]
 	if !ok {
 		return ResolvedDispatch{}, errors.New("repository is not enrolled")
 	}
 	if in.Repo != canonical {
-		return ResolvedDispatch{}, errors.New("repository casing does not match repos entry")
+		return ResolvedDispatch{}, errors.New("repository casing does not match enrolled entry")
 	}
-	repoCfg := cfg.Repos[canonical]
+	repoCfg := cfg.Enrolled[canonical]
 	if in.HeadSHA != "" && !isLowerHex40(in.HeadSHA) {
 		return ResolvedDispatch{}, errors.New("invalid head_sha")
 	}

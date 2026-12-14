@@ -15,7 +15,8 @@ options:
   no_parent_owners: false
 ```
 
-- Only a single document is allowed per file. Duplicate keys, unknown fields, YAML anchors and aliases, tabs in indentation, and YAML 1.1 booleans (`yes`/`no`) are rejected.
+- Only a single document is allowed per file. Duplicate keys, unknown fields (including Prow fields such as `labels`, `emeritus_approvers`, `emeritus_reviewers`, and `filters`), YAML anchors and aliases, tabs in indentation or after `-`, control/format/Unicode line-separator characters (including UTF-8 BOM), unquoted `null`/`~`, multiline flow sequences, trailing commas in flow sequences, inline `options: {no_parent_owners: true}`, and non-lowercase booleans (`True`/`yes`/`no`) are rejected.
+- Active `OWNERS_ALIASES` files (outside ignored `vendor/<subdir>/...` and `node_modules/` directories) fail closed so copied Prow alias names cannot accidentally grant approval to matching GitHub logins.
 - Usernames must be 1 to 39 characters of ASCII letters, digits, single hyphens (no `--`), or underscores, starting and ending with a letter or digit. `@mentions`, `org/team` handles, `[bot]` accounts, and surrounding whitespace fail closed.
 - Handles are normalized to lowercase, deduplicated, and sorted.
 - Symlinks and other non-regular git entries named `OWNERS` (`mode != 100644`) are rejected.

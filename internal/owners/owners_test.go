@@ -192,6 +192,31 @@ func TestParse(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "unicode line separator in comment rejected",
+			yaml:    "options: # x\u2028  no_parent_owners: true\napprovers:\n  - alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "unicode paragraph separator in comment rejected",
+			yaml:    "# \u2029approvers:\napprovers:\n  - alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "tab after dash rejected",
+			yaml:    "approvers:\n  -\talice\n",
+			wantErr: true,
+		},
+		{
+			name:    "unquoted null handle rejected",
+			yaml:    "approvers:\n  - null\n",
+			wantErr: true,
+		},
+		{
+			name:    "unquoted Null in flow list rejected",
+			yaml:    "approvers: [alice, Null]\n",
+			wantErr: true,
+		},
+		{
 			name:    "no_parent_owners without approvers rejected",
 			yaml:    "options:\n  no_parent_owners: true\nreviewers:\n  - alice\n",
 			wantErr: true,
@@ -615,6 +640,70 @@ func TestLoadFromBranchModeAndAncestorScoping(t *testing.T) {
 		}
 		if _, err := LoadFromLocalDir(dir); err != nil {
 			t.Fatalf("expected directory named OWNERS to be skipped, got %v", err)
+		}
+	})
+
+	t.Run("rejects active OWNERS_ALIASES while ignoring vendored OWNERS_ALIASES", func(t *testing.T) {
+		r := &fakeRepoReader{
+			sha: "abc",
+			entries: []gh.TreeEntry{
+				{Path: "OWNERS", Type: "blob", Mode: "100644"},
+				{Path: "OWNERS_ALIASES", Type: "blob", Mode: "100644"},
+			},
+			files: map[string][]byte{
+				"OWNERS": []byte("approvers:\n  - root\n"),
+			},
+		}
+		if _, _, err := LoadFromBranch(context.Background(), r, "o", "r", "main", []string{"README.md"}); err == nil {
+			t.Fatal("expected active OWNERS_ALIASES to fail closed on scoped load")
+		}
+		if _, _, err := LoadFromBranch(context.Background(), r, "o", "r", "main", nil); err == nil {
+			t.Fatal("expected active OWNERS_ALIASES to fail closed on full load")
+		}
+
+		// vendored OWNERS_ALIASES is ignored
+		rv := &fakeRepoReader{
+			sha: "abc",
+			entries: []gh.TreeEntry{
+				{Path: "OWNERS", Type: "blob", Mode: "100644"},
+				{Path: "vendor/k8s.io/client-go/OWNERS_ALIASES", Type: "blob", Mode: "100644"},
+			},
+			files: map[string][]byte{
+				"OWNERS": []byte("approvers:\n  - root\n"),
+			},
+		}
+		if _, _, err := LoadFromBranch(context.Background(), rv, "o", "r", "main", nil); err != nil {
+			t.Fatalf("expected vendored OWNERS_ALIASES to be ignored, got %v", err)
+		}
+
+		// truncated tree rejects root OWNERS_ALIASES
+		rt := &fakeRepoReader{
+			sha:       "abc",
+			truncated: true,
+			dirTrees: map[string][]gh.TreeEntry{
+				"abc": {
+					{Path: "OWNERS", Type: "blob", Mode: "100644", SHA: "b-root"},
+					{Path: "OWNERS_ALIASES", Type: "blob", Mode: "100644", SHA: "b-alias"},
+				},
+			},
+			files: map[string][]byte{
+				"OWNERS": []byte("approvers:\n  - root\n"),
+			},
+		}
+		if _, _, err := LoadFromBranch(context.Background(), rt, "o", "r", "main", []string{"README.md"}); err == nil {
+			t.Fatal("expected truncated tree with OWNERS_ALIASES to fail closed")
+		}
+
+		// LoadFromLocalDir rejects root OWNERS_ALIASES
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "OWNERS"), []byte("approvers:\n  - root\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "OWNERS_ALIASES"), []byte("aliases:\n  leads:\n    - root\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadFromLocalDir(dir); err == nil {
+			t.Fatal("expected LoadFromLocalDir with OWNERS_ALIASES to fail closed")
 		}
 	})
 }

@@ -92,7 +92,7 @@ jobs:
       run_owners: ${{ steps.validate.outputs.run_owners }}
       run_merge_queue: ${{ steps.validate.outputs.run_merge_queue }}
       concurrency_key: ${{ steps.validate.outputs.concurrency_key }}
-      needs_sweep: ${{ steps.sweep-check.outputs.needs_sweep }}
+      sweep_since: ${{ steps.sweep-check.outputs.sweep_since }}
     steps:
       - name: Download and verify github-automation
         id: bin
@@ -163,18 +163,18 @@ jobs:
             "--base-ref=${BASE_REF}" \
             "--merge-group-head=${MG_HEAD}" \
             "--github-output=${GITHUB_OUTPUT}"
-      - name: Check whether incremental sweep is stale
+      - name: Check whether fallback sweep is needed
         id: sweep-check
         env:
           GH_TOKEN: ${{ github.token }}
           RUNNER_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          recent=""
+          sweep_since=""
           ok=0
           for attempt in 1 2 3; do
-            if recent="$(gh api "repos/${RUNNER_REPO}/actions/workflows/sweep.yaml/runs?per_page=100" \
-              --jq 'any(.workflow_runs[]?; .status != "completed" or (.conclusion != "cancelled" and .conclusion != "skipped" and .conclusion != "startup_failure" and ((now - (.created_at | if type == "string" then (fromdateiso8601? // 0) else 0 end)) < 1800)))')"; then
+            if sweep_since="$(gh api "repos/${RUNNER_REPO}/actions/workflows/sweep.yaml/runs?per_page=100" \
+              --jq 'if any(.workflow_runs[]?; .status != "completed") then "" else ([.workflow_runs[]? | select(.conclusion != "cancelled" and .conclusion != "skipped" and .conclusion != "startup_failure") | (.created_at | if type == "string" then (fromdateiso8601? // empty) else empty end)] | max // 0) as $latest | (now - $latest) as $age | if $latest == 0 or $age >= 2700 then "0s" elif $age >= 1800 then "45m" else "" end end')"; then
               ok=1
               break
             fi
@@ -184,20 +184,24 @@ jobs:
           done
           if [[ "${ok}" -ne 1 ]]; then
             >&2 echo "warning: failed to check recent sweep.yaml runs after 3 attempts; skipping fallback"
-            echo "needs_sweep=false" >> "${GITHUB_OUTPUT}"
+            echo "sweep_since=" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
-          if [[ "${recent}" == "true" ]]; then
-            echo "needs_sweep=false" >> "${GITHUB_OUTPUT}"
-          else
-            echo "needs_sweep=true" >> "${GITHUB_OUTPUT}"
-          fi
+          case "${sweep_since}" in
+            45m|0s)
+              printf 'sweep_since=%s\n' "${sweep_since}" >> "${GITHUB_OUTPUT}"
+              ;;
+            *)
+              echo "sweep_since=" >> "${GITHUB_OUTPUT}"
+              ;;
+          esac
 
   owners-check:
     needs: resolve
     if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && needs.resolve.result == 'success' && needs.resolve.outputs.run_owners == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions: {}
     concurrency:
       group: owners-${{ needs.resolve.outputs.concurrency_key }}
       cancel-in-progress: false
@@ -282,6 +286,7 @@ jobs:
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.run_attempt == 1 && needs.resolve.result == 'success' && needs.resolve.outputs.run_merge_queue == 'true' && needs.owners-check.result != 'cancelled' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions: {}
     concurrency:
       group: mq-${{ needs.resolve.outputs.concurrency_key }}
       cancel-in-progress: false
@@ -360,23 +365,46 @@ jobs:
 
   sweep-fallback:
     needs: resolve
-    if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && needs.resolve.result == 'success' && needs.resolve.outputs.needs_sweep == 'true'
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && needs.resolve.result == 'success' && needs.resolve.outputs.sweep_since != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: write
     steps:
-      - name: Dispatch incremental sweep
+      - name: Dispatch fallback sweep if still stale
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           RUNNER_REPO: ${{ github.repository }}
+          SWEEP_SINCE: ${{ needs.resolve.outputs.sweep_since }}
         run: |
           set -euo pipefail
-          payload='{"ref":"main","inputs":{"since":"45m"}}'
+          case "${SWEEP_SINCE}" in
+            45m|0s) ;;
+            *)
+              >&2 printf 'unexpected sweep_since %q\n' "${SWEEP_SINCE}"
+              exit 1
+              ;;
+          esac
+          # Re-check immediately before dispatching to avoid duplicate dispatches on overlapping reconciles.
+          still_needed=""
+          for attempt in 1 2 3; do
+            if still_needed="$(gh api "repos/${RUNNER_REPO}/actions/workflows/sweep.yaml/runs?per_page=100" \
+              --jq 'if any(.workflow_runs[]?; .status != "completed") then "" else ([.workflow_runs[]? | select(.conclusion != "cancelled" and .conclusion != "skipped" and .conclusion != "startup_failure") | (.created_at | if type == "string" then (fromdateiso8601? // empty) else empty end)] | max // 0) as $latest | (now - $latest) as $age | if $latest == 0 or $age >= 2700 then "0s" elif $age >= 1800 then "45m" else "" end end')"; then
+              break
+            fi
+            if [[ "${attempt}" -lt 3 ]]; then
+              sleep "$((attempt * 2))"
+            fi
+          done
+          if [[ "${still_needed}" != "45m" && "${still_needed}" != "0s" ]]; then
+            echo "recent or active sweep.yaml run appeared, skipping"
+            exit 0
+          fi
+          payload="$(jq -nc --arg since "${still_needed}" '{ref: "main", inputs: {since: $since}}')"
           for attempt in 1 2 3; do
             if gh api --method POST "repos/${RUNNER_REPO}/actions/workflows/sweep.yaml/dispatches" --input - <<<"${payload}"; then
-              echo "dispatched sweep.yaml (since=45m)"
+              printf 'dispatched sweep.yaml (since=%s)\n' "${still_needed}"
               exit 0
             fi
             if [[ "${attempt}" -lt 3 ]]; then
