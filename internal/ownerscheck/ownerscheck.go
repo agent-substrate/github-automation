@@ -23,6 +23,8 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -31,16 +33,23 @@ import (
 )
 
 const (
-	DefaultCheckName     = "owners"
-	DefaultHoldLabel     = "DO NOT MERGE"
-	MergeQueueRefPrefix  = "heads/gh-readonly-queue/"
-	evaluatingTitle      = "Evaluating OWNERS"
-	sweepInProgressGrace = 10 * time.Minute
-	maxCheckSummaryBytes = 60000
-	summaryTruncSuffix   = "\n\n... (truncated)"
-	docsGuideURL         = "https://github.com/agent-substrate/github-automation/blob/main/docs/using.md"
-	docsGuideFooter      = "\nSee the [PR automation guide](" + docsGuideURL + ").\n"
+	DefaultCheckName           = "owners"
+	DefaultHoldLabel           = "DO NOT MERGE"
+	MergeQueueRefPrefix        = "heads/gh-readonly-queue/"
+	evaluatingTitle            = "Evaluating OWNERS"
+	sweepInProgressGrace       = 10 * time.Minute
+	mergeGroupSweepGrace       = 2 * time.Minute
+	defaultSweepRateLimitFloor = 250
+	defaultSweepConcurrency    = 4
+	maxCheckSummaryBytes       = 60000
+	summaryTruncSuffix         = "\n\n... (truncated)"
+	docsGuideURL               = "https://github.com/agent-substrate/github-automation/blob/main/docs/using.md"
+	docsGuideFooter            = "\nSee the [PR automation guide](" + docsGuideURL + ").\n"
 )
+
+type rateLimitReporter interface {
+	RateLimitRemaining() (core int, coreKnown bool, graphql int, graphqlKnown bool)
+}
 
 // PRClient is the minimal read interface required to evaluate one pull request
 type PRClient interface {
@@ -67,20 +76,22 @@ type Client interface {
 
 // Options configures an owners-check run
 type Options struct {
-	Owner          string
-	Repo           string
-	CheckName      string
-	DetailsURL     string
-	OwnersAppID    int64 // optional GitHub App ID filter used during sweep dedup/freshness checks
-	HoldLabel      string
-	PRNumber       int
-	HeadSHA        string
-	BaseRef        string
-	ManagedBases   []string // optional path.Match branch patterns with optional "!" exclusions; empty includes all open PRs at head SHA
-	MergeGroupHead string
-	LocalOwnersDir string // allowed only when DryRun is true
-	DryRun         bool
-	nowFn          func() time.Time
+	Owner                 string
+	Repo                  string
+	CheckName             string
+	DetailsURL            string
+	OwnersAppID           int64 // optional GitHub App ID filter used during sweep dedup/freshness checks
+	HoldLabel             string
+	PRNumber              int
+	HeadSHA               string
+	BaseRef               string
+	ManagedBases          []string // optional path.Match branch patterns with optional "!" exclusions; empty includes all open PRs at head SHA
+	MergeGroupHead        string
+	LocalOwnersDir        string // allowed only when DryRun is true
+	DryRun                bool
+	MinRateLimitRemaining int // optional floor for RunSweep; 0 defaults to 250, < 0 disables
+	SweepConcurrency      int // optional worker concurrency for RunSweep; <= 0 defaults to 4
+	nowFn                 func() time.Time
 }
 
 // ValidApproval records an approving review that passed all checks
@@ -489,14 +500,36 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 	if opts.nowFn != nil {
 		now = opts.nowFn
 	}
+	minRateLimit := opts.MinRateLimitRemaining
+	if minRateLimit == 0 {
+		minRateLimit = defaultSweepRateLimitFloor
+	}
 	listStartedAt := now()
 	var cutoff time.Time
 	if since > 0 {
 		cutoff = listStartedAt.UTC().Add(-since)
 	}
+	cachedClient := newSweepCacheClient(client)
+	var (
+		results []*Result
+		errs    []error
+	)
+
+	// Backfill stalled merge_group entries first so lost merge_group dispatches recover quickly
+	// even on large repositories with many open PRs.
+	mgResults, mgErr := sweepMergeGroups(ctx, client, cachedClient, opts, listStartedAt, minRateLimit, now)
+	results = append(results, mgResults...)
+	if mgErr != nil {
+		errs = append(errs, mgErr)
+	}
+
+	if err := checkSweepRateLimit(client, minRateLimit); err != nil {
+		return results, errors.Join(append(errs, err)...)
+	}
+
 	openPRs, err := client.ListOpenPullRequests(ctx, opts.Owner, opts.Repo, cutoff)
 	if err != nil {
-		return nil, err
+		return results, errors.Join(append(errs, err)...)
 	}
 	shaOrder := make([]string, 0, len(openPRs))
 	candidatesBySHA := make(map[string][]int, len(openPRs))
@@ -513,29 +546,244 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 		}
 		candidatesBySHA[key] = append(candidatesBySHA[key], p.Number)
 	}
-	cachedClient := newSweepCacheClient(client)
+	workers := opts.SweepConcurrency
+	if workers <= 0 {
+		workers = defaultSweepConcurrency
+	}
+	if workers > len(shaOrder) && len(shaOrder) > 0 {
+		workers = len(shaOrder)
+	}
+
+	prResults := make([]*Result, len(shaOrder))
+	prErrs := make([]error, len(shaOrder))
+	var (
+		nextIdx     atomic.Int64
+		stoppedAtRL atomic.Bool
+		rlErrMu     sync.Mutex
+		rlErr       error
+		wg          sync.WaitGroup
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				if stoppedAtRL.Load() {
+					return
+				}
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(shaOrder) {
+					return
+				}
+				if err := checkSweepRateLimit(client, minRateLimit); err != nil {
+					if stoppedAtRL.CompareAndSwap(false, true) {
+						rlErrMu.Lock()
+						rlErr = fmt.Errorf("%w (%d/%d PR head SHAs remaining)", err, len(shaOrder)-i, len(shaOrder))
+						rlErrMu.Unlock()
+					}
+					return
+				}
+				headSHA := shaOrder[i]
+				perOpts := opts
+				perOpts.PRNumber = 0
+				perOpts.HeadSHA = headSHA
+				var candidates []int
+				if since == 0 {
+					// full sweep reuses the open-PR snapshot from listStartedAt
+					candidates = candidatesBySHA[strings.ToLower(headSHA)]
+				}
+				// anchor freshness at listStartedAt for all sweeps because sweepCacheClient caches base branch heads
+				res, err := runInternal(ctx, cachedClient, perOpts, true, candidates, listStartedAt)
+				if err != nil {
+					prErrs[i] = fmt.Errorf("head SHA %s: %w", headSHA, err)
+					continue
+				}
+				prResults[i] = res
+			}
+		}()
+	}
+	wg.Wait()
+	for i := range shaOrder {
+		if prResults[i] != nil {
+			results = append(results, prResults[i])
+		}
+		if prErrs[i] != nil {
+			errs = append(errs, prErrs[i])
+		}
+	}
+	if rlErr != nil {
+		errs = append(errs, rlErr)
+	}
+	return results, errors.Join(errs...)
+}
+
+func checkSweepRateLimit(client Client, minRemaining int) error {
+	if minRemaining <= 0 {
+		return nil
+	}
+	rl, ok := client.(rateLimitReporter)
+	if !ok {
+		return nil
+	}
+	core, coreKnown, gql, gqlKnown := rl.RateLimitRemaining()
+	if coreKnown && core < minRemaining {
+		return fmt.Errorf("stopped sweep early: GitHub core API rate limit remaining (%d) below %d floor", core, minRemaining)
+	}
+	if gqlKnown && gql < minRemaining {
+		return fmt.Errorf("stopped sweep early: GitHub graphql API rate limit remaining (%d) below %d floor", gql, minRemaining)
+	}
+	return nil
+}
+
+// mergeGroupCacheClient shares immutable SHA-addressed tree/file caches with sweepCacheClient
+// without caching mutable GetBranchHeadSHA calls needed by runMergeGroupWithRetry.
+type mergeGroupCacheClient struct {
+	Client
+	cache *sweepCacheClient
+}
+
+func (c *mergeGroupCacheClient) ListTree(ctx context.Context, owner, repo, sha string) ([]gh.TreeEntry, bool, error) {
+	return c.cache.ListTree(ctx, owner, repo, sha)
+}
+
+func (c *mergeGroupCacheClient) ListTreeNonRecursive(ctx context.Context, owner, repo, treeSHA string) ([]gh.TreeEntry, bool, error) {
+	return c.cache.ListTreeNonRecursive(ctx, owner, repo, treeSHA)
+}
+
+func (c *mergeGroupCacheClient) GetFileRaw(ctx context.Context, owner, repo, ref, filePath string) ([]byte, error) {
+	return c.cache.GetFileRaw(ctx, owner, repo, ref, filePath)
+}
+
+func sweepMergeGroups(ctx context.Context, client Client, cache *sweepCacheClient, opts Options, listStartedAt time.Time, minRateLimit int, now func() time.Time) ([]*Result, error) {
+	refs, err := client.ListMatchingRefs(ctx, opts.Owner, opts.Repo, MergeQueueRefPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list active merge queue refs: %w", err)
+	}
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	wantPrefix := "refs/" + MergeQueueRefPrefix
+	branchSet := make(map[string]struct{})
+	for _, ref := range refs {
+		rest, ok := strings.CutPrefix(ref.Ref, wantPrefix)
+		if !ok {
+			continue
+		}
+		idx := strings.LastIndex(rest, "/")
+		if idx <= 0 {
+			continue
+		}
+		branch := rest[:idx]
+		if isManagedBase(branch, opts.ManagedBases) {
+			branchSet[branch] = struct{}{}
+		}
+	}
+	if len(branchSet) == 0 {
+		return nil, nil
+	}
+	branches := make([]string, 0, len(branchSet))
+	for b := range branchSet {
+		branches = append(branches, b)
+	}
+	slices.Sort(branches)
+
+	checkName := opts.CheckName
+	if checkName == "" {
+		checkName = DefaultCheckName
+	}
+	mgClient := &mergeGroupCacheClient{Client: client, cache: cache}
+	seenHeads := make(map[string]struct{})
 	var (
 		results []*Result
 		errs    []error
 	)
-	for _, headSHA := range shaOrder {
-		perOpts := opts
-		perOpts.PRNumber = 0
-		perOpts.HeadSHA = headSHA
-		var candidates []int
-		if since == 0 {
-			// full sweep reuses the open-PR snapshot from listStartedAt
-			candidates = candidatesBySHA[strings.ToLower(headSHA)]
+	for _, branch := range branches {
+		if err := checkSweepRateLimit(client, minRateLimit); err != nil {
+			errs = append(errs, err)
+			break
 		}
-		// anchor freshness at listStartedAt for all sweeps because sweepCacheClient caches base branch heads
-		res, err := runInternal(ctx, cachedClient, perOpts, true, candidates, listStartedAt)
+		entries, err := client.ListMergeQueueEntries(ctx, opts.Owner, opts.Repo, branch)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("head SHA %s: %w", headSHA, err))
+			if errors.Is(err, gh.ErrNoMergeQueue) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("merge queue %q: %w", branch, err))
 			continue
 		}
-		results = append(results, res)
+		for _, entry := range entries {
+			if entry.State != "AWAITING_CHECKS" || entry.HeadCommitOID == "" {
+				continue
+			}
+			headKey := strings.ToLower(entry.HeadCommitOID)
+			if _, dup := seenHeads[headKey]; dup {
+				continue
+			}
+			seenHeads[headKey] = struct{}{}
+
+			if err := checkSweepRateLimit(client, minRateLimit); err != nil {
+				errs = append(errs, err)
+				return results, errors.Join(errs...)
+			}
+			needsBackfill, checkErr := mergeGroupNeedsBackfill(ctx, client, opts, checkName, entry, now())
+			if checkErr != nil {
+				errs = append(errs, fmt.Errorf("merge group %s (%s): %w", entry.HeadCommitOID, branch, checkErr))
+				continue
+			}
+			if !needsBackfill {
+				continue
+			}
+
+			perOpts := opts
+			perOpts.PRNumber = 0
+			perOpts.HeadSHA = ""
+			perOpts.BaseRef = branch
+			perOpts.MergeGroupHead = entry.HeadCommitOID
+			res, err := runInternal(ctx, mgClient, perOpts, true, nil, listStartedAt)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("merge group %s (%s): %w", entry.HeadCommitOID, branch, err))
+				continue
+			}
+			results = append(results, res)
+		}
 	}
 	return results, errors.Join(errs...)
+}
+
+func mergeGroupNeedsBackfill(ctx context.Context, client Client, opts Options, checkName string, entry gh.MergeQueueEntry, now time.Time) (bool, error) {
+	runs, err := client.ListCheckRunsForRef(ctx, opts.Owner, opts.Repo, entry.HeadCommitOID, checkName, opts.OwnersAppID)
+	if err != nil {
+		return false, err
+	}
+	var latest *gh.CheckRun
+	for i := range runs {
+		r := &runs[i]
+		if r.Name != checkName {
+			continue
+		}
+		if opts.OwnersAppID > 0 && (r.App == nil || r.App.ID != opts.OwnersAppID) {
+			continue
+		}
+		if latest == nil || r.ID > latest.ID {
+			latest = r
+		}
+	}
+	if latest != nil {
+		if latest.Status == "completed" {
+			return false, nil
+		}
+		if IsEvaluatingCheckRun(*latest) && !latest.StartedAt.IsZero() && now.Sub(latest.StartedAt) < sweepInProgressGrace {
+			return false, nil
+		}
+		return true, nil
+	}
+	readyAt := entry.HeadCommitCommittedAt
+	if readyAt.IsZero() {
+		readyAt = entry.EnqueuedAt
+	}
+	if !readyAt.IsZero() && now.Sub(readyAt) < mergeGroupSweepGrace {
+		return false, nil
+	}
+	return true, nil
 }
 
 type cachedTree struct {
@@ -543,72 +791,135 @@ type cachedTree struct {
 	truncated bool
 }
 
-// sweepCacheClient memoizes base-branch head SHAs and immutable git tree/file reads
-// across one RunSweep invocation so large repos do not refetch OWNERS trees per PR.
+type flightCall[T any] struct {
+	done chan struct{}
+	val  T
+	err  error
+}
+
+type flightCache[T any] struct {
+	mu     sync.Mutex
+	values map[string]T
+	flight map[string]*flightCall[T]
+}
+
+func newFlightCache[T any]() *flightCache[T] {
+	return &flightCache[T]{
+		values: make(map[string]T),
+		flight: make(map[string]*flightCall[T]),
+	}
+}
+
+func (fc *flightCache[T]) do(ctx context.Context, key string, fn func() (T, error), clone func(T) T) (T, error) {
+	fc.mu.Lock()
+	if v, ok := fc.values[key]; ok {
+		fc.mu.Unlock()
+		return clone(v), nil
+	}
+	if call, ok := fc.flight[key]; ok {
+		fc.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			var zero T
+			return zero, ctx.Err()
+		case <-call.done:
+			if call.err != nil {
+				var zero T
+				return zero, call.err
+			}
+			return clone(call.val), nil
+		}
+	}
+	call := &flightCall[T]{done: make(chan struct{})}
+	fc.flight[key] = call
+	fc.mu.Unlock()
+
+	val, err := fn()
+	call.val = val
+	call.err = err
+
+	fc.mu.Lock()
+	delete(fc.flight, key)
+	if err == nil {
+		fc.values[key] = clone(val)
+	}
+	fc.mu.Unlock()
+	close(call.done)
+
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return clone(val), nil
+}
+
+// sweepCacheClient memoizes base-branch head SHAs, active merge-queue refs, and immutable git tree/file reads
+// across one RunSweep invocation so large repos do not refetch OWNERS trees or merge-queue refs per PR.
 type sweepCacheClient struct {
 	Client
-	branchSHAs map[string]string
-	trees      map[string]cachedTree
-	nonRec     map[string]cachedTree
-	files      map[string][]byte
+	branchSHAs   *flightCache[string]
+	trees        *flightCache[cachedTree]
+	nonRec       *flightCache[cachedTree]
+	files        *flightCache[[]byte]
+	matchingRefs *flightCache[[]gh.GitRef]
 }
 
 func newSweepCacheClient(base Client) *sweepCacheClient {
 	return &sweepCacheClient{
-		Client:     base,
-		branchSHAs: make(map[string]string),
-		trees:      make(map[string]cachedTree),
-		nonRec:     make(map[string]cachedTree),
-		files:      make(map[string][]byte),
+		Client:       base,
+		branchSHAs:   newFlightCache[string](),
+		trees:        newFlightCache[cachedTree](),
+		nonRec:       newFlightCache[cachedTree](),
+		files:        newFlightCache[[]byte](),
+		matchingRefs: newFlightCache[[]gh.GitRef](),
 	}
+}
+
+func cloneCachedTree(t cachedTree) cachedTree {
+	return cachedTree{entries: slices.Clone(t.entries), truncated: t.truncated}
 }
 
 func (c *sweepCacheClient) GetBranchHeadSHA(ctx context.Context, owner, repo, branch string) (string, error) {
 	key := owner + "/" + repo + ":" + branch
-	if sha, ok := c.branchSHAs[key]; ok {
-		return sha, nil
-	}
-	sha, err := c.Client.GetBranchHeadSHA(ctx, owner, repo, branch)
-	if err == nil && sha != "" {
-		c.branchSHAs[key] = sha
-	}
-	return sha, err
+	return c.branchSHAs.do(ctx, key, func() (string, error) {
+		sha, err := c.Client.GetBranchHeadSHA(ctx, owner, repo, branch)
+		if err == nil && sha == "" {
+			return "", fmt.Errorf("branch %q resolved to empty sha", branch)
+		}
+		return sha, err
+	}, func(s string) string { return s })
+}
+
+func (c *sweepCacheClient) ListMatchingRefs(ctx context.Context, owner, repo, prefix string) ([]gh.GitRef, error) {
+	key := owner + "/" + repo + ":" + prefix
+	return c.matchingRefs.do(ctx, key, func() ([]gh.GitRef, error) {
+		return c.Client.ListMatchingRefs(ctx, owner, repo, prefix)
+	}, slices.Clone[[]gh.GitRef])
 }
 
 func (c *sweepCacheClient) ListTree(ctx context.Context, owner, repo, sha string) ([]gh.TreeEntry, bool, error) {
 	key := owner + "/" + repo + ":" + sha
-	if t, ok := c.trees[key]; ok {
-		return t.entries, t.truncated, nil
-	}
-	entries, truncated, err := c.Client.ListTree(ctx, owner, repo, sha)
-	if err == nil {
-		c.trees[key] = cachedTree{entries: entries, truncated: truncated}
-	}
-	return entries, truncated, err
+	t, err := c.trees.do(ctx, key, func() (cachedTree, error) {
+		entries, truncated, err := c.Client.ListTree(ctx, owner, repo, sha)
+		return cachedTree{entries: entries, truncated: truncated}, err
+	}, cloneCachedTree)
+	return t.entries, t.truncated, err
 }
 
 func (c *sweepCacheClient) ListTreeNonRecursive(ctx context.Context, owner, repo, treeSHA string) ([]gh.TreeEntry, bool, error) {
 	key := owner + "/" + repo + ":" + treeSHA
-	if t, ok := c.nonRec[key]; ok {
-		return t.entries, t.truncated, nil
-	}
-	entries, truncated, err := c.Client.ListTreeNonRecursive(ctx, owner, repo, treeSHA)
-	if err == nil {
-		c.nonRec[key] = cachedTree{entries: entries, truncated: truncated}
-	}
-	return entries, truncated, err
+	t, err := c.nonRec.do(ctx, key, func() (cachedTree, error) {
+		entries, truncated, err := c.Client.ListTreeNonRecursive(ctx, owner, repo, treeSHA)
+		return cachedTree{entries: entries, truncated: truncated}, err
+	}, cloneCachedTree)
+	return t.entries, t.truncated, err
 }
 
 func (c *sweepCacheClient) GetFileRaw(ctx context.Context, owner, repo, ref, filePath string) ([]byte, error) {
 	key := owner + "/" + repo + ":" + ref + ":" + filePath
-	if data, ok := c.files[key]; ok {
-		return slices.Clone(data), nil
-	}
-	data, err := c.Client.GetFileRaw(ctx, owner, repo, ref, filePath)
-	if err == nil {
-		c.files[key] = slices.Clone(data)
-	}
-	return data, err
+	return c.files.do(ctx, key, func() ([]byte, error) {
+		return c.Client.GetFileRaw(ctx, owner, repo, ref, filePath)
+	}, slices.Clone[[]byte])
 }
 
 func runFromPR(ctx context.Context, client Client, opts Options, markInProgress func(string) error) (*Result, []*gh.PullRequest, error) {
@@ -1050,9 +1361,14 @@ func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *
 		return dec, nil, fmt.Errorf("failed to list reviews for PR #%d: %w", pr.Number, err)
 	}
 
-	lastBaseRefChanged, err := client.LatestBaseRefChangedAt(ctx, owner, repo, pr.Number)
-	if err != nil {
-		return dec, nil, fmt.Errorf("failed to get latest base_ref_changed event for PR #%d: %w", pr.Number, err)
+	// Only query base_ref_changed timeline events when at least one non-bot, non-self approval matches head SHA.
+	prelimValid, _ := evaluateReviews(reviews, pr.Head.SHA, pr.User.ID, time.Time{})
+	var lastBaseRefChanged time.Time
+	if len(prelimValid) > 0 {
+		lastBaseRefChanged, err = client.LatestBaseRefChangedAt(ctx, owner, repo, pr.Number)
+		if err != nil {
+			return dec, nil, fmt.Errorf("failed to get latest base_ref_changed event for PR #%d: %w", pr.Number, err)
+		}
 	}
 
 	after, err := client.GetPullRequest(ctx, owner, repo, pr.Number)

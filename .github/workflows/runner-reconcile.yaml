@@ -200,7 +200,7 @@ jobs:
     needs: resolve
     if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && needs.resolve.result == 'success' && needs.resolve.outputs.run_owners == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions: {}
     concurrency:
       group: owners-${{ needs.resolve.outputs.concurrency_key }}

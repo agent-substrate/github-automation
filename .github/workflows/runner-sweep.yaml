@@ -133,7 +133,7 @@ jobs:
     needs: list
     if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && needs.list.result == 'success' && needs.list.outputs.repos != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     concurrency:
       group: owners-${{ matrix.repo }}-sweep
       cancel-in-progress: false

@@ -720,6 +720,46 @@ func TestClientHardening(t *testing.T) {
 			t.Fatalf("unexpected repository metadata: %+v err=%v", repo, err)
 		}
 	})
+
+	t.Run("tracks rate limit remaining and parses merge queue timestamps", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/repos/o/r":
+				w.Header().Set("X-RateLimit-Resource", "core")
+				w.Header().Set("X-RateLimit-Remaining", "4123")
+				_, _ = w.Write([]byte(`{"id":1,"name":"r","owner":{"login":"o"}}`))
+			case "/graphql":
+				w.Header().Set("X-RateLimit-Resource", "graphql")
+				w.Header().Set("X-RateLimit-Remaining", "3890")
+				_, _ = w.Write([]byte(`{"data":{"repository":{"mergeQueue":{"entries":{"pageInfo":{"hasNextPage":false},"nodes":[{"position":1,"state":"AWAITING_CHECKS","enqueuedAt":"2026-12-14T10:00:00Z","headCommit":{"oid":"mg1","committedDate":"2026-12-14T10:02:00Z"},"baseCommit":{"oid":"base1"},"pullRequest":{"id":"PR_1","number":7,"headRefOid":"prhead1","state":"OPEN"}}]}}}}}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := NewClient("tok", WithBaseURL(srv.URL), WithGraphQLURL(srv.URL+"/graphql"))
+		if _, coreKnown, _, gqlKnown := c.RateLimitRemaining(); coreKnown || gqlKnown {
+			t.Fatal("expected unknown rate limits before any request")
+		}
+		if _, err := c.GetRepository(context.Background(), "o", "r"); err != nil {
+			t.Fatal(err)
+		}
+		entries, err := c.ListMergeQueueEntries(context.Background(), "o", "r", "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		core, coreKnown, gql, gqlKnown := c.RateLimitRemaining()
+		if !coreKnown || core != 4123 || !gqlKnown || gql != 3890 {
+			t.Fatalf("got rate limits core=%d(%v) gql=%d(%v), want 4123/3890", core, coreKnown, gql, gqlKnown)
+		}
+		if len(entries) != 1 || entries[0].EnqueuedAt.IsZero() || entries[0].HeadCommitCommittedAt.IsZero() {
+			t.Fatalf("expected parsed merge queue timestamps, got %+v", entries)
+		}
+		if !entries[0].HeadCommitCommittedAt.Equal(time.Date(2026, 12, 14, 10, 2, 0, 0, time.UTC)) {
+			t.Fatalf("unexpected HeadCommitCommittedAt: %v", entries[0].HeadCommitCommittedAt)
+		}
+	})
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

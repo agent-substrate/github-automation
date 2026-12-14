@@ -30,6 +30,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -56,14 +57,16 @@ var errCrossOriginRedirect = errors.New("refusing cross-origin redirect")
 
 // Client talks to GitHub's REST and GraphQL APIs
 type Client struct {
-	httpClient      *http.Client
-	baseURL         string
-	graphqlURL      string
-	token           string
-	maxResponseBody int64
-	maxAttempts     int
-	retryBaseDelay  time.Duration
-	sleepFn         func(context.Context, time.Duration) error
+	httpClient                *http.Client
+	baseURL                   string
+	graphqlURL                string
+	token                     string
+	maxResponseBody           int64
+	maxAttempts               int
+	retryBaseDelay            time.Duration
+	sleepFn                   func(context.Context, time.Duration) error
+	coreRateLimitRemaining    atomic.Int64
+	graphqlRateLimitRemaining atomic.Int64
 }
 
 // Option configures a Client
@@ -99,6 +102,8 @@ func NewClient(token string, opts ...Option) *Client {
 	for _, opt := range opts {
 		opt(c)
 	}
+	c.coreRateLimitRemaining.Store(-1)
+	c.graphqlRateLimitRemaining.Store(-1)
 	if c.httpClient.CheckRedirect == nil {
 		cloned := *c.httpClient
 		cloned.CheckRedirect = sameOriginRedirect
@@ -364,6 +369,7 @@ func (c *Client) doWithRetry(ctx context.Context, method, rawURL string, reqBody
 		}
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 		_ = resp.Body.Close()
+		c.recordRateLimit(rawURL, resp.Header)
 		if readErr != nil {
 			return nil, resp.Header, fmt.Errorf("failed to read response body: %w", readErr)
 		}
@@ -397,6 +403,41 @@ func (c *Client) doWithRetry(ctx context.Context, method, rawURL string, reqBody
 		}
 	}
 	return nil, nil, fmt.Errorf("request %s %s exhausted retries", method, rawURL)
+}
+
+func (c *Client) recordRateLimit(rawURL string, hdr http.Header) {
+	if hdr == nil {
+		return
+	}
+	rawRem := strings.TrimSpace(hdr.Get("X-RateLimit-Remaining"))
+	if rawRem == "" {
+		return
+	}
+	rem, err := strconv.ParseInt(rawRem, 10, 64)
+	if err != nil || rem < 0 {
+		return
+	}
+	resource := strings.ToLower(strings.TrimSpace(hdr.Get("X-RateLimit-Resource")))
+	if resource == "" {
+		if rawURL == c.graphqlURL {
+			resource = "graphql"
+		} else {
+			resource = "core"
+		}
+	}
+	switch resource {
+	case "core":
+		c.coreRateLimitRemaining.Store(rem)
+	case "graphql":
+		c.graphqlRateLimitRemaining.Store(rem)
+	}
+}
+
+// RateLimitRemaining returns the last observed X-RateLimit-Remaining values for core REST and GraphQL APIs
+func (c *Client) RateLimitRemaining() (core int, coreKnown bool, graphql int, graphqlKnown bool) {
+	coreVal := c.coreRateLimitRemaining.Load()
+	gqlVal := c.graphqlRateLimitRemaining.Load()
+	return int(coreVal), coreVal >= 0, int(gqlVal), gqlVal >= 0
 }
 
 func (c *Client) doJSON(ctx context.Context, method, rawURL string, reqBody, out any) (http.Header, error) {
@@ -710,14 +751,16 @@ type HeadRefForcePush struct {
 
 // MergeQueueEntry represents an entry from GraphQL repository.mergeQueue.entries
 type MergeQueueEntry struct {
-	Position      int
-	State         string
-	HeadCommitOID string
-	BaseCommitOID string
-	PRNumber      int
-	PRNodeID      string
-	PRHeadRefOID  string
-	PRState       string
+	Position              int
+	State                 string
+	EnqueuedAt            time.Time
+	HeadCommitOID         string
+	HeadCommitCommittedAt time.Time
+	BaseCommitOID         string
+	PRNumber              int
+	PRNodeID              string
+	PRHeadRefOID          string
+	PRState               string
 }
 
 // OpenPullRequestSummary is a lightweight summary returned by GraphQL open PR sweeps
@@ -1428,7 +1471,8 @@ func (c *Client) ListMergeQueueEntries(ctx context.Context, owner, repo, branch 
 					nodes {
 						position
 						state
-						headCommit { oid }
+						enqueuedAt
+						headCommit { oid committedDate }
 						baseCommit { oid }
 						pullRequest { id number headRefOid state }
 					}
@@ -1452,8 +1496,10 @@ func (c *Client) ListMergeQueueEntries(ctx context.Context, owner, repo, branch 
 						Nodes []struct {
 							Position   int    `json:"position"`
 							State      string `json:"state"`
+							EnqueuedAt string `json:"enqueuedAt"`
 							HeadCommit *struct {
-								OID string `json:"oid"`
+								OID           string `json:"oid"`
+								CommittedDate string `json:"committedDate"`
 							} `json:"headCommit"`
 							BaseCommit *struct {
 								OID string `json:"oid"`
@@ -1484,8 +1530,18 @@ func (c *Client) ListMergeQueueEntries(ctx context.Context, owner, repo, branch 
 				Position: n.Position,
 				State:    n.State,
 			}
+			if n.EnqueuedAt != "" {
+				if t, err := time.Parse(time.RFC3339, n.EnqueuedAt); err == nil {
+					e.EnqueuedAt = t
+				}
+			}
 			if n.HeadCommit != nil {
 				e.HeadCommitOID = n.HeadCommit.OID
+				if n.HeadCommit.CommittedDate != "" {
+					if t, err := time.Parse(time.RFC3339, n.HeadCommit.CommittedDate); err == nil {
+						e.HeadCommitCommittedAt = t
+					}
+				}
 			}
 			if n.BaseCommit != nil {
 				e.BaseCommitOID = n.BaseCommit.OID
