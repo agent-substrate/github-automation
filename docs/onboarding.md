@@ -18,7 +18,7 @@ Creating a repository from `repo-template` copies `.github/workflows/*` and `OWN
      ```
 2. **Configure repository settings, Actions policy, and rulesets.**
    - Enable squash merge (and disable merge commits/rebase if enforcing `SQUASH` merge queue), enable auto-delete head branches, and enable GitHub's `SQUASH` merge queue on `main`.
-   - Add a repository Actions policy (`POST /repos/{owner}/{repo}/actions/policies`) allowing `pull_request_target` scoped strictly to `.github/workflows/automation-nudge.yaml` (plus `.github/workflows/pr-gate.yaml` only if used).
+   - Add a repository Actions policy (`POST /repos/{owner}/{repo}/actions/policies`) allowing `schedule`, `pull_request_target`, `merge_group`, `workflow_run`, `issue_comment`, and `push` scoped strictly to `.github/workflows/automation-nudge.yaml` (plus `.github/workflows/pr-gate.yaml` only if used).
    - Enable `protect-main` and `require-owners` rulesets with `owners` pinned to the org's `owners-bot` numeric `integration_id` (and `DCO` pinned to `dco-2`'s `integration_id`). For repositories with `release-*` branches, add a config entry in [`agent-substrate/github-admin`](https://github.com/agent-substrate/github-admin) so per-branch `merge-queue-release-X.Y` and `require-owners` rulesets stay reconciled.
 3. **Enroll the repository in `repos.json` in `<org>/automation-runner`.**
    - Add the bare repository name under `repos` (use `{}` to inherit `default`, or override only the fields that differ, such as `branches`, `default_branch`, `auto_merge`, or `merge_method`).

@@ -25,7 +25,7 @@ Each GitHub organization runs its own dedicated GitHub Apps. App private keys ar
 
 ### Doorbell Hint Boundary
 
-Target repositories never hold `owners-bot` or `merge-bot` credentials. When an event happens on a target repository (`pull_request_target`, `merge_group`, `workflow_run`, `issue_comment`, or `push` to active `OWNERS`), `automation-nudge.yaml` calls `nudge.yaml@v1`, which mints a short-lived `actions: write` token scoped to `automation-runner` and sends a `workflow_dispatch` hint to `reconcile.yaml` on `main`.
+Target repositories never hold `owners-bot` or `merge-bot` credentials. When an event happens on a target repository (`pull_request_target`, `merge_group`, `workflow_run`, `issue_comment`, or `push` to active `OWNERS`), `automation-nudge.yaml` calls `nudge.yaml@v1`, which mints a short-lived `actions: write` token scoped to `automation-runner` and sends a `workflow_dispatch` hint to `reconcile.yaml` on `main`. On `schedule` (`17 7 * * *`), `nudge.yaml@v1` checks whether `sweep.yaml` already has an active or recent (<20h) `sweep (0s)` run and dispatches `sweep.yaml` (`since=0s`) if not.
 
 `automation-runner` treats every dispatch input as untrusted:
 
@@ -101,7 +101,12 @@ GitHub attaches Check Runs to `(commit_sha, check_name)` instead of `(PR, base_r
 
 ### 7. GitHub 60-Day Scheduled Workflow Auto-Disable
 
-On public repositories, GitHub automatically disables `on: schedule` workflows (`sweep.yaml` on `automation-runner`) if the repository receives no git commits for 60 days (`workflow_dispatch` runs of `reconcile.yaml` do not reset the timer). Real-time reconciles keep working, so backup sweeps would stop silently unless checked. Check `sweep.yaml` workflow state (`disabled_inactivity`) periodically in org drift audits.
+On public repositories, GitHub automatically disables `on: schedule` workflows after 60 days without git commits (`disabled_inactivity`), which also rejects `workflow_dispatch` calls on a disabled workflow. `automation-runner` avoids this by keeping `sweep.yaml` `workflow_dispatch`-only (no `on: schedule`):
+
+- Daily full `0s` sweeps are driven by `automation-nudge.yaml`'s `17 7 * * *` cron across enrolled repositories (deduplicated to one `sweep (0s)` per 20 hours in `nudge.yaml`), so sweeps stay active as long as any enrolled repository receives a commit within 60 days.
+- Incremental `45m` sweeps are dispatched on real PR activity by `runner-reconcile.yaml`'s isolated zero-secret `sweep-fallback` job (`permissions: { actions: write }` on `GITHUB_TOKEN`, while `resolve`, `owners-check`, and `merge-queue` keep `permissions: {}`) whenever no `sweep.yaml` run is active or started within the last 30 minutes.
+
+If every enrolled repository in an organization goes 60 days without a commit, daily sweeps pause until a commit or PR event arrives; any PR event still triggers incremental catch-up sweeps via `sweep-fallback`.
 
 ### 8. Single-Maintainer Edits On Another Author's PR
 

@@ -122,6 +122,37 @@ jobs:
             fi
             dispatched=1
           }
+          dispatch_sweep() {
+            local since="$1"
+            local payload resp run_url expected_prefix suffix attempt ok
+            payload="$(jq -n --arg since "${since}" '{ref: "main", return_run_details: true, inputs: {since: $since}}')"
+            resp=""
+            ok=0
+            for attempt in 1 2 3; do
+              if resp="$(gh api --method POST "repos/${OWNER}/${RUNNER_REPO}/actions/workflows/sweep.yaml/dispatches" --input - <<<"${payload}")"; then
+                ok=1
+                break
+              fi
+              if [[ "${attempt}" -lt 3 ]]; then
+                sleep "$((attempt * 2))"
+              fi
+            done
+            if [[ "${ok}" -ne 1 ]]; then
+              >&2 printf 'failed to dispatch sweep (since=%s) after 3 attempts\n' "${since}"
+              exit 1
+            fi
+            run_url="$(jq -r 'if type == "object" and (.html_url | type) == "string" then .html_url else empty end' <<<"${resp}" 2>/dev/null || true)"
+            expected_prefix="https://github.com/${OWNER}/${RUNNER_REPO}/actions/runs/"
+            suffix="${run_url#"${expected_prefix}"}"
+            if [[ "${run_url}" == "${expected_prefix}"* && "${suffix}" =~ ^[1-9][0-9]*$ ]]; then
+              printf 'dispatched sweep since=%s: %s\n' "${since}" "${run_url}"
+              printf -- '- Dispatched `sweep (%s)`: [sweep run %s](%s)\n' "${since}" "${suffix}" "${run_url}" >> "${GITHUB_STEP_SUMMARY}"
+            else
+              >&2 printf 'unexpected workflow_dispatch response (missing run html_url)\n'
+              printf -- '- Dispatched `sweep (%s)` to [%s/%s](https://github.com/%s/%s/actions/workflows/sweep.yaml)\n' "${since}" "${OWNER}" "${RUNNER_REPO}" "${OWNER}" "${RUNNER_REPO}" >> "${GITHUB_STEP_SUMMARY}"
+            fi
+            dispatched=1
+          }
           is_ci_workflow() {
             local target="$1" entry
             [[ -n "${target}" ]] || return 1
@@ -136,6 +167,16 @@ jobs:
             return 1
           }
           case "${EVENT_NAME}" in
+            schedule)
+              recent="$(gh api "repos/${OWNER}/${RUNNER_REPO}/actions/workflows/sweep.yaml/runs?per_page=100" \
+                --jq 'any(.workflow_runs[]?; .display_title == "sweep (0s)" and (.status != "completed" or (.conclusion != "cancelled" and ((now - (.created_at | fromdateiso8601)) < 72000))))')"
+              if [[ "${recent}" == "true" ]]; then
+                echo "recent or active daily sweep (0s) exists, skipping"
+                printf -- '- Skipped daily `sweep (0s)`: a recent or active run already exists on [%s/%s](https://github.com/%s/%s/actions/workflows/sweep.yaml)\n' "${OWNER}" "${RUNNER_REPO}" "${OWNER}" "${RUNNER_REPO}" >> "${GITHUB_STEP_SUMMARY}"
+                exit 0
+              fi
+              dispatch_sweep "0s"
+              ;;
             merge_group)
               dispatch "merge-group" "" "" "" "${MG_BASE}" "${MG_HEAD}"
               ;;

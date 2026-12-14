@@ -85,12 +85,16 @@ jobs:
           app_id_re = re.compile(r"\A[1-9][0-9]*\Z")
           want_if = "github.ref == 'refs/heads/main' && github.run_attempt == 1"
 
+          expr_open = "$" + "{{"
+          expr_close = "}}"
+          want_sweep_run_name = "sweep (" + expr_open + " inputs.since " + expr_close + ")"
+          want_sweep_since = expr_open + " inputs.since " + expr_close
           expected = {
-              "reconcile.yaml": (".github/workflows/runner-reconcile.yaml", {"workflow_dispatch"}),
-              "sweep.yaml": (".github/workflows/runner-sweep.yaml", {"schedule", "workflow_dispatch"}),
+              "reconcile.yaml": (".github/workflows/runner-reconcile.yaml", {"workflow_dispatch"}, {"actions": "write"}, None),
+              "sweep.yaml": (".github/workflows/runner-sweep.yaml", {"workflow_dispatch"}, None, want_sweep_run_name),
           }
           seen = None
-          for name, (rel_wf, want_triggers) in expected.items():
+          for name, (rel_wf, want_triggers, want_job_perms, want_run_name) in expected.items():
               doc = load_strict(wf_dir / name)
               if True in doc and "on" in doc:
                   sys.exit(f"{name}: duplicate 'on' trigger key (both unquoted on: and quoted \"on\":)")
@@ -99,16 +103,20 @@ jobs:
                   sys.exit(f"{name}: on triggers {sorted(on_cfg.keys()) if isinstance(on_cfg, dict) else on_cfg!r} must equal {sorted(want_triggers)}")
               if doc.get("permissions") != {}:
                   sys.exit(f"{name}: top-level permissions must be {{}}")
+              if want_run_name is not None and str(doc.get("run-name", "")).strip() != want_run_name:
+                  sys.exit(f"{name}: run-name {doc.get('run-name')!r} must equal {want_run_name!r}")
               jobs = doc.get("jobs", {})
               if len(jobs) != 1:
                   sys.exit(f"{name}: expected exactly one job")
               jname, job = next(iter(jobs.items()))
-              if "permissions" in job:
-                  sys.exit(f"{name}:{jname}: job-level permissions must not be set")
+              if want_job_perms is None:
+                  if "permissions" in job:
+                      sys.exit(f"{name}:{jname}: job-level permissions must not be set")
+              elif job.get("permissions") != want_job_perms:
+                  sys.exit(f"{name}:{jname}: job-level permissions {job.get('permissions')!r} must equal {want_job_perms!r}")
               if job.get("secrets") != "inherit":
                   sys.exit(f"{name}:{jname}: secrets must be 'inherit'")
               cond = str(job.get("if", "")).strip()
-              expr_open = "$" + "{{"
               if cond.startswith(expr_open) and cond.endswith("}}"):
                   cond = cond[3:-2].strip()
               cond = " ".join(cond.split())
@@ -119,6 +127,8 @@ jobs:
                   sys.exit(f"{name}:{jname}: uses must be pinned to a 40-char SHA")
               target, ref = uses.rsplit("@", 1)
               with_map = job.get("with", {})
+              if name == "sweep.yaml" and str(with_map.get("since", "")).strip() != want_sweep_since:
+                  sys.exit(f"{name}:{jname}: with.since {with_map.get('since')!r} must equal {want_sweep_since!r}")
               auto_repo = str(with_map.get("automation_repo", ""))
               binary_tag = str(with_map.get("binary_tag", ""))
               binary_sha256 = str(with_map.get("binary_sha256", ""))

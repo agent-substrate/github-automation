@@ -45,6 +45,8 @@ permissions: {}
 jobs:
   reconcile:
     if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    permissions:
+      actions: write
     uses: agent-substrate/github-automation/.github/workflows/runner-reconcile.yaml@0000000000000000000000000000000000000000 # v0.1.0
     with:
       automation_repo: agent-substrate/github-automation

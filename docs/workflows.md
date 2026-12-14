@@ -6,10 +6,10 @@ Reusable workflows live under `.github/workflows/`. Caller templates live under 
 
 - Target repositories run `pr-gate.yaml` and `retest.yaml` locally with `GITHUB_TOKEN` (no extra secrets).
 - Target repositories call `nudge.yaml` with explicit `secrets:` mapping (no `secrets: inherit`) for an org-scoped doorbell App (`substrate-nudge-bot`) that has only `actions: write` (plus mandatory `metadata: read`), webhooks disabled, and is installed exclusively on the org's `automation-runner` repository.
-- `automation-runner` holds the `substrate-owners-bot` and `substrate-merge-bot` private keys in `main`-only environments (`owners-bot` and `merge-bot`, `deployment: false`). It calls `runner-reconcile.yaml` on `workflow_dispatch` and `runner-sweep.yaml` on schedule.
+- `automation-runner` holds the `substrate-owners-bot` and `substrate-merge-bot` private keys in `main`-only environments (`owners-bot` and `merge-bot`, `deployment: false`). It calls `runner-reconcile.yaml` and `runner-sweep.yaml` on `workflow_dispatch`.
 - Every dispatch input is treated as an untrusted hint and validated by `github-automation runner-config` against `repos.json` checked out from live `refs/heads/main`. Both `owners-check` and `merge-queue` re-derive repository state from GitHub and mint single-repo installation tokens with explicit permission subsets.
 - `runner-reconcile.yaml` and `runner-sweep.yaml` fix `hold_label` to `DO NOT MERGE`, `check_name` to `owners`, and the environment names to `owners-bot` and `merge-bot`. `owners_app_id` is passed once from `automation-runner`'s caller workflows.
-- `nudge.yaml` always dispatches `reconcile.yaml` on `main`.
+- `nudge.yaml` dispatches `reconcile.yaml` on `main` for PR, review, comment, merge-group, and `OWNERS`-push events, and dispatches `sweep.yaml` (`since=0s`) on `schedule` when no daily sweep is active or ran within the last 20 hours.
 
 ## Pinning And Release Binary Verification
 
@@ -18,7 +18,7 @@ Reusable workflows live under `.github/workflows/`. Caller templates live under 
 - `release.yaml` runs only on `push` of tags matching `refs/tags/vX.Y.Z` (job-level `contents: write`, no cache) and publishes `github-automation-linux-amd64` with its `.sha256` file built with `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local go build -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w"`.
 - `automation-runner`'s `reconcile.yaml` and `sweep.yaml` pin `uses:` to a 40-character lowercase commit SHA together with `automation_repo`, `binary_tag`, `binary_sha256`, and `owners_app_id`.
 - Runtime jobs in `runner-reconcile.yaml` and `runner-sweep.yaml` download `github-automation-linux-amd64` over HTTPS into a fresh directory under `RUNNER_TEMP`, check it is a regular non-symlink file matching `binary_sha256` with `sha256sum -c`, and `chmod 0500` it before running `runner-config` or minting any App token.
-- `examples/caller-workflows/runner-verify.yaml` runs on pull requests and pushes to `automation-runner` `main`. It rejects duplicate YAML keys and unexpected files in `.github/workflows/`, checks that `reconcile.yaml` and `sweep.yaml` declare only the expected `on:` triggers, set top-level `permissions: {}` with no job-level `permissions` and `secrets: inherit`, share matching `automation_repo` (default `agent-substrate/github-automation`), SHA, `binary_tag`, `binary_sha256`, and `owners_app_id` pins, match the exact `refs/heads/main` and `github.run_attempt == 1` guard, resolves peeled `refs/tags/<binary_tag>` to the pinned SHA, verifies the pinned commit is on `refs/heads/main`, verifies the published release asset against `binary_sha256`, rebuilds the pinned commit with the same Go version and flags to confirm `binary_sha256`, and runs `runner-config validate --file=repos.json`.
+- `examples/caller-workflows/runner-verify.yaml` runs on pull requests and pushes to `automation-runner` `main`. It rejects duplicate YAML keys and unexpected files in `.github/workflows/`, checks that `reconcile.yaml` and `sweep.yaml` declare only `workflow_dispatch`, set top-level `permissions: {}` with job-level `permissions: { actions: write }` only on `reconcile.yaml` (and none on `sweep.yaml`), set `secrets: inherit`, set `run-name` and `with.since` on `sweep.yaml`, share matching `automation_repo` (default `agent-substrate/github-automation`), SHA, `binary_tag`, `binary_sha256`, and `owners_app_id` pins, match the exact `refs/heads/main` and `github.run_attempt == 1` guard, resolves peeled `refs/tags/<binary_tag>` to the pinned SHA, verifies the pinned commit is on `refs/heads/main`, verifies the published release asset against `binary_sha256`, rebuilds the pinned commit with the same Go version and flags to confirm `binary_sha256`, and runs `runner-config validate --file=repos.json`.
 
 ## Releasing And Upgrading
 
@@ -114,7 +114,7 @@ Other organizations such as `agent-substrate-plugins` reuse `agent-substrate/git
 - `runner-reconcile.yaml` sets `concurrency` per job (`owners-<key>` and `mq-<key>`) with `cancel-in-progress: false`.
 - `runner-sweep.yaml` mints a read-only `owners-bot` installation token (`metadata: read`) to list active repositories from `/installation/repositories`, selects only repositories explicitly enrolled in `repos.json` via `runner-config list`, resolves one `runner_sha` from `refs/heads/main`, validates `since` (`0s` or a positive integer duration in `s`, `m`, or `h` up to `24h`), and fans out `sweep` (`owners-check --sweep`) and `dequeue-queued` (`merge-queue --sweep-queued`) in parallel per repository. `reconcile.yaml` in `sweep` mode (triggered by pushes touching `**/OWNERS`) runs `owners-check --sweep --since=0s` followed by `merge-queue --sweep-queued`.
 - Sweeps never enqueue pull requests; they only refresh `owners` Check Runs and dequeue queued pull requests that are now held, draft, or unapproved.
-- `examples/caller-workflows/runner-sweep.yaml` schedules incremental sweeps every 30 minutes (`45m`), a daily full sweep at `17 7 * * *` (`0s`), and restricts `workflow_dispatch` `since` to `45m` or `0s`.
+- `examples/caller-workflows/runner-sweep.yaml` accepts only `workflow_dispatch` (`since` restricted to `45m` or `0s`, `run-name: "sweep (${{ inputs.since }})"`) so GitHub's 60-day public-repo `on: schedule` auto-disable never disables it. Incremental `45m` sweeps are dispatched on real PR activity by `runner-reconcile.yaml`'s isolated zero-secret `sweep-fallback` job (`permissions: { actions: write }`, keeping `permissions: {}` on `resolve`, `owners-check`, and `merge-queue`) whenever no `sweep.yaml` run is active or started within the last 30 minutes. Daily full `0s` sweeps are driven by `automation-nudge.yaml`'s `17 7 * * *` cron across enrolled repositories, deduplicated in `nudge.yaml` against `display_title == "sweep (0s)"` within a 20-hour window.
 - `retest` omits `concurrency` so rapid comments do not drop intermediate runs.
 
 ## Shared Doorbell Tradeoffs
@@ -123,7 +123,7 @@ Any workflow able to read `AUTOMATION_NUDGE_PRIVATE_KEY` in an enrolled reposito
 
 ## Public Repository Policy
 
-Public repositories block `pull_request_target` by default with `startup_failure`. Add a repository Actions policy (`POST /repos/{owner}/{repo}/actions/policies`) scoped to `.github/workflows/automation-nudge.yaml` and `.github/workflows/pr-gate.yaml` covering `pull_request_target`, `merge_group`, `workflow_run`, `issue_comment`, and `push`.
+Public repositories block `pull_request_target` by default with `startup_failure`. Add a repository Actions policy (`POST /repos/{owner}/{repo}/actions/policies`) scoped to `.github/workflows/automation-nudge.yaml` (and `.github/workflows/pr-gate.yaml` if used) covering `schedule`, `pull_request_target`, `merge_group`, `workflow_run`, `issue_comment`, and `push`.
 
 ## Known Constraints
 
