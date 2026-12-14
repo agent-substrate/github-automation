@@ -42,13 +42,11 @@ var reservedRepos = []string{
 	"github-automation",
 }
 
-// Config holds validated automation-runner defaults, opt-outs, and per-repo overrides.
+// Config holds validated automation-runner defaults and enrolled repositories.
 type Config struct {
-	Default      RepoConfig
-	Exclude      []string
-	Repos        map[string]RepoConfig
-	excludeLower map[string]struct{}
-	reposLower   map[string]string
+	Default    RepoConfig
+	Repos      map[string]RepoConfig
+	reposLower map[string]string
 }
 
 // RepoConfig holds validated automation settings for one repository or the org default.
@@ -101,7 +99,7 @@ func LoadFile(path, selfRepo string) (*Config, error) {
 	return Parse(data, selfRepo)
 }
 
-// Parse strictly decodes and validates a default-in repos.json document.
+// Parse strictly decodes and validates an explicit opt-in repos.json document.
 func Parse(data []byte, selfRepo string) (*Config, error) {
 	if err := ValidateBareName(selfRepo); err != nil {
 		return nil, fmt.Errorf("invalid self-repo %q: %w", selfRepo, err)
@@ -117,13 +115,14 @@ func Parse(data []byte, selfRepo string) (*Config, error) {
 		return nil, errors.New("repos config must be a JSON object")
 	}
 
-	cfg := &Config{
-		Repos:        make(map[string]RepoConfig),
-		excludeLower: make(map[string]struct{}),
-		reposLower:   make(map[string]string),
-	}
-	var hasDefault bool
-	seenTop := make(map[string]struct{}, 3)
+	var (
+		rawDefault *rawRepoConfig
+		rawRepos   map[string]*rawRepoConfig
+		reposLower map[string]string
+		hasDefault bool
+		hasRepos   bool
+	)
+	seenTop := make(map[string]struct{}, 2)
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -145,26 +144,16 @@ func Parse(data []byte, selfRepo string) (*Config, error) {
 			if err != nil {
 				return nil, fmt.Errorf("default: %w", err)
 			}
-			def, err := validateRepoConfig(raw)
-			if err != nil {
-				return nil, fmt.Errorf("default: %w", err)
-			}
-			cfg.Default = def
+			rawDefault = raw
 			hasDefault = true
-		case "exclude":
-			exclude, excludeLower, err := decodeExcludeList(dec, selfRepo)
-			if err != nil {
-				return nil, fmt.Errorf("exclude: %w", err)
-			}
-			cfg.Exclude = exclude
-			cfg.excludeLower = excludeLower
 		case "repos":
-			repos, reposLower, err := decodeRepoMap(dec, selfRepo)
+			repos, lowerMap, err := decodeRawRepoMap(dec, selfRepo)
 			if err != nil {
 				return nil, fmt.Errorf("repos: %w", err)
 			}
-			cfg.Repos = repos
-			cfg.reposLower = reposLower
+			rawRepos = repos
+			reposLower = lowerMap
+			hasRepos = true
 		default:
 			return nil, fmt.Errorf("unknown top-level key %q", field)
 		}
@@ -183,58 +172,37 @@ func Parse(data []byte, selfRepo string) (*Config, error) {
 	if !hasDefault {
 		return nil, errors.New("default is required")
 	}
-	for lower, repo := range cfg.reposLower {
-		if _, excluded := cfg.excludeLower[lower]; excluded {
-			return nil, fmt.Errorf("repository %q cannot appear in both exclude and repos", repo)
-		}
+	if !hasRepos {
+		return nil, errors.New("repos is required")
 	}
-	return cfg, nil
-}
-
-func decodeExcludeList(dec *json.Decoder, selfRepo string) ([]string, map[string]struct{}, error) {
-	tok, err := dec.Token()
+	def, err := validateDefaultConfig(rawDefault)
 	if err != nil {
-		return nil, nil, err
+		return nil, fmt.Errorf("default: %w", err)
 	}
-	if tok == nil {
-		return nil, nil, errors.New("must not be null")
+
+	names := make([]string, 0, len(rawRepos))
+	for name := range rawRepos {
+		names = append(names, name)
 	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '[' {
-		return nil, nil, errors.New("must be an array of repository names")
-	}
-	var out []string
-	seenLower := make(map[string]struct{})
-	for dec.More() {
-		itemTok, err := dec.Token()
+	slices.Sort(names)
+
+	resolvedRepos := make(map[string]RepoConfig, len(rawRepos))
+	for _, repo := range names {
+		rc, err := validateRepoOverride(rawRepos[repo], def)
 		if err != nil {
-			return nil, nil, err
+			return nil, fmt.Errorf("repos: repository %q: %w", repo, err)
 		}
-		repo, ok := itemTok.(string)
-		if !ok {
-			return nil, nil, errors.New("entries must be strings")
-		}
-		if err := validateConfigurableRepoName(repo, selfRepo, "always excluded"); err != nil {
-			return nil, nil, fmt.Errorf("repository %q: %w", repo, err)
-		}
-		lower := strings.ToLower(repo)
-		if _, dup := seenLower[lower]; dup {
-			return nil, nil, fmt.Errorf("duplicate repository %q", repo)
-		}
-		seenLower[lower] = struct{}{}
-		out = append(out, repo)
+		resolvedRepos[repo] = rc
 	}
-	endTok, err := dec.Token()
-	if err != nil {
-		return nil, nil, err
-	}
-	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
-		return nil, nil, errors.New("expected closing bracket")
-	}
-	return out, seenLower, nil
+
+	return &Config{
+		Default:    def,
+		Repos:      resolvedRepos,
+		reposLower: reposLower,
+	}, nil
 }
 
-func decodeRepoMap(dec *json.Decoder, selfRepo string) (map[string]RepoConfig, map[string]string, error) {
+func decodeRawRepoMap(dec *json.Decoder, selfRepo string) (map[string]*rawRepoConfig, map[string]string, error) {
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, nil, err
@@ -246,7 +214,7 @@ func decodeRepoMap(dec *json.Decoder, selfRepo string) (map[string]RepoConfig, m
 	if !ok || delim != '{' {
 		return nil, nil, errors.New("must be a JSON object")
 	}
-	out := make(map[string]RepoConfig)
+	out := make(map[string]*rawRepoConfig)
 	seenLower := make(map[string]string)
 	for dec.More() {
 		keyTok, err := dec.Token()
@@ -257,7 +225,7 @@ func decodeRepoMap(dec *json.Decoder, selfRepo string) (map[string]RepoConfig, m
 		if !ok {
 			return nil, nil, errors.New("repository key must be a string")
 		}
-		if err := validateConfigurableRepoName(repo, selfRepo, "cannot be configured"); err != nil {
+		if err := validateConfigurableRepoName(repo, selfRepo, "cannot be enrolled"); err != nil {
 			return nil, nil, fmt.Errorf("repository %q: %w", repo, err)
 		}
 		lower := strings.ToLower(repo)
@@ -270,11 +238,7 @@ func decodeRepoMap(dec *json.Decoder, selfRepo string) (map[string]RepoConfig, m
 		if err != nil {
 			return nil, nil, fmt.Errorf("repository %q: %w", repo, err)
 		}
-		cfg, err := validateRepoConfig(raw)
-		if err != nil {
-			return nil, nil, fmt.Errorf("repository %q: %w", repo, err)
-		}
-		out[repo] = cfg
+		out[repo] = raw
 	}
 	endTok, err := dec.Token()
 	if err != nil {
@@ -367,22 +331,32 @@ func ensureEOF(dec *json.Decoder) error {
 	return nil
 }
 
-func validateRepoConfig(raw *rawRepoConfig) (RepoConfig, error) {
+func validateDefaultConfig(raw *rawRepoConfig) (RepoConfig, error) {
 	if raw.Branches == nil {
 		return RepoConfig{}, errors.New("branches is required")
 	}
-	branches := *raw.Branches
-	if err := validateSingleLine(branches); err != nil {
-		return RepoConfig{}, fmt.Errorf("invalid branches: %w", err)
-	}
-	if strings.TrimSpace(branches) == "" {
-		return RepoConfig{}, errors.New("branches must not be empty")
-	}
-	if err := ownerscheck.ValidateBranchPatterns(ownerscheck.SplitBranchPatterns(branches)); err != nil {
-		return RepoConfig{}, fmt.Errorf("invalid branches: %w", err)
+	return validateRepoOverride(raw, RepoConfig{
+		DefaultBranch: DefaultBranch,
+		MergeMethod:   DefaultMergeMethod,
+	})
+}
+
+func validateRepoOverride(raw *rawRepoConfig, base RepoConfig) (RepoConfig, error) {
+	branches := base.Branches
+	if raw.Branches != nil {
+		branches = *raw.Branches
+		if err := validateSingleLine(branches); err != nil {
+			return RepoConfig{}, fmt.Errorf("invalid branches: %w", err)
+		}
+		if strings.TrimSpace(branches) == "" {
+			return RepoConfig{}, errors.New("branches must not be empty")
+		}
+		if err := ownerscheck.ValidateBranchPatterns(ownerscheck.SplitBranchPatterns(branches)); err != nil {
+			return RepoConfig{}, fmt.Errorf("invalid branches: %w", err)
+		}
 	}
 
-	defaultBranch := DefaultBranch
+	defaultBranch := base.DefaultBranch
 	if raw.DefaultBranch != nil {
 		defaultBranch = *raw.DefaultBranch
 		if err := validateBranchRef(defaultBranch, false); err != nil {
@@ -390,12 +364,12 @@ func validateRepoConfig(raw *rawRepoConfig) (RepoConfig, error) {
 		}
 	}
 
-	autoMerge := false
+	autoMerge := base.AutoMerge
 	if raw.AutoMerge != nil {
 		autoMerge = *raw.AutoMerge
 	}
 
-	mergeMethod := DefaultMergeMethod
+	mergeMethod := base.MergeMethod
 	if raw.MergeMethod != nil {
 		mergeMethod = *raw.MergeMethod
 		switch mergeMethod {
@@ -413,7 +387,7 @@ func validateRepoConfig(raw *rawRepoConfig) (RepoConfig, error) {
 	}, nil
 }
 
-// SelectRepos filters candidate org repository names against reserved and excluded entries.
+// SelectRepos returns candidate org repository names explicitly enrolled in repos.json.
 func SelectRepos(cfg *Config, selfRepo string, candidates []string) ([]string, error) {
 	if err := ValidateBareName(selfRepo); err != nil {
 		return nil, fmt.Errorf("invalid self-repo %q: %w", selfRepo, err)
@@ -432,11 +406,12 @@ func SelectRepos(cfg *Config, selfRepo string, candidates []string) ([]string, e
 		if isReservedRepo(name, selfRepo) {
 			continue
 		}
-		if _, excluded := cfg.excludeLower[lower]; excluded {
+		canonical, ok := cfg.reposLower[lower]
+		if !ok {
 			continue
 		}
-		if canonical, ok := cfg.reposLower[lower]; ok && name != canonical {
-			return nil, fmt.Errorf("repository %q casing does not match repos override %q", name, canonical)
+		if name != canonical {
+			return nil, fmt.Errorf("repository %q casing does not match repos entry %q", name, canonical)
 		}
 		selected = append(selected, name)
 	}
@@ -444,16 +419,11 @@ func SelectRepos(cfg *Config, selfRepo string, candidates []string) ([]string, e
 	return selected, nil
 }
 
-// VerifyConfiguredReposPresent fails if any exclude or repos entry does not match a candidate repository.
+// VerifyConfiguredReposPresent fails if any enrolled repos entry does not match a candidate repository.
 func VerifyConfiguredReposPresent(cfg *Config, candidates []string) error {
 	present := make(map[string]struct{}, len(candidates))
 	for _, name := range candidates {
-		present[strings.ToLower(name)] = struct{}{}
-	}
-	for _, name := range cfg.Exclude {
-		if _, ok := present[strings.ToLower(name)]; !ok {
-			return fmt.Errorf("exclude entry %q does not match any active public repository", name)
-		}
+		present[name] = struct{}{}
 	}
 	repos := make([]string, 0, len(cfg.Repos))
 	for name := range cfg.Repos {
@@ -461,32 +431,30 @@ func VerifyConfiguredReposPresent(cfg *Config, candidates []string) error {
 	}
 	slices.Sort(repos)
 	for _, name := range repos {
-		if _, ok := present[strings.ToLower(name)]; !ok {
-			return fmt.Errorf("repos override %q does not match any active public repository", name)
+		if _, ok := present[name]; !ok {
+			return fmt.Errorf("enrolled repository %q does not match any active public repository", name)
 		}
 	}
 	return nil
 }
 
-// Resolve validates untrusted dispatch inputs against defaults, opt-outs, and overrides.
+// Resolve validates untrusted dispatch inputs against enrolled repos in repos.json.
 func Resolve(cfg *Config, selfRepo string, in DispatchInput) (ResolvedDispatch, error) {
 	if err := ValidateBareName(selfRepo); err != nil {
 		return ResolvedDispatch{}, fmt.Errorf("invalid self-repo %q: %w", selfRepo, err)
 	}
 	if err := ValidateBareName(in.Repo); err != nil || isReservedRepo(in.Repo, selfRepo) {
-		return ResolvedDispatch{}, errors.New("repository is excluded")
+		return ResolvedDispatch{}, errors.New("repository is not enrolled")
 	}
 	repoKey := strings.ToLower(in.Repo)
-	if _, excluded := cfg.excludeLower[repoKey]; excluded {
-		return ResolvedDispatch{}, errors.New("repository is excluded")
+	canonical, ok := cfg.reposLower[repoKey]
+	if !ok {
+		return ResolvedDispatch{}, errors.New("repository is not enrolled")
 	}
-	repoCfg := cfg.Default
-	if canonical, ok := cfg.reposLower[repoKey]; ok {
-		if in.Repo != canonical {
-			return ResolvedDispatch{}, errors.New("repository casing does not match repos override")
-		}
-		repoCfg = cfg.Repos[canonical]
+	if in.Repo != canonical {
+		return ResolvedDispatch{}, errors.New("repository casing does not match repos entry")
 	}
+	repoCfg := cfg.Repos[canonical]
 	if in.HeadSHA != "" && !isLowerHex40(in.HeadSHA) {
 		return ResolvedDispatch{}, errors.New("invalid head_sha")
 	}

@@ -20,8 +20,8 @@ Creating a repository from `repo-template` copies `.github/workflows/*` and `OWN
    - Enable squash merge (and disable merge commits/rebase if enforcing `SQUASH` merge queue), enable auto-delete head branches, and enable GitHub's `SQUASH` merge queue on `main`.
    - Add a repository Actions policy (`POST /repos/{owner}/{repo}/actions/policies`) allowing `pull_request_target` scoped strictly to `.github/workflows/automation-nudge.yaml` (plus `.github/workflows/pr-gate.yaml` only if used).
    - Enable `protect-main` and `require-owners` rulesets with `owners` pinned to the org's `owners-bot` numeric `integration_id` (and `DCO` pinned to `dco-2`'s `integration_id`). For repositories with `release-*` branches, add a config entry in [`agent-substrate/github-admin`](https://github.com/agent-substrate/github-admin) so per-branch `merge-queue-release-X.Y` and `require-owners` rulesets stay reconciled.
-3. **Update `repos.json` in `<org>/automation-runner`.**
-   - Remove the repository from `exclude` (if previously excluded) and add an entry under `repos` if it needs non-default `branches`, `default_branch`, or `auto_merge` settings.
+3. **Enroll the repository in `repos.json` in `<org>/automation-runner`.**
+   - Add the bare repository name under `repos` (use `{}` to inherit `default`, or override only the fields that differ, such as `branches`, `default_branch`, `auto_merge`, or `merge_method`).
    - Open a PR on `<org>/automation-runner`, wait for `verify` (`runner-config validate`) to pass, and merge.
 4. **Grant doorbell secret visibility and App installation access.**
    - Sync `AUTOMATION_NUDGE_CLIENT_ID` and `AUTOMATION_NUDGE_PRIVATE_KEY` org secret visibility (`selected`) from `repos.json`:
@@ -33,9 +33,9 @@ Creating a repository from `repo-template` copies `.github/workflows/*` and `OWN
 5. **Smoke-test on a small PR.**
    - Open a test PR and verify `nudge / dispatch` succeeds, `owners` transitions from `Evaluating OWNERS` to `Waiting for OWNERS approval` (`queued`) with a working **Details** link, approval flips `owners` to `completed`/`success` and enqueues the PR, and `DO NOT MERGE` holds and dequeues it.
 
-## Offboarding Or Excluding A Repository
+## Offboarding A Repository
 
-1. Add the bare repository name to `exclude` in `<org>/automation-runner`'s `repos.json` (removing any `repos` override) and merge.
+1. Remove the repository from `repos` in `<org>/automation-runner`'s `repos.json` and merge.
 2. Re-run `hack/sync-nudge-secrets.sh` to revoke `AUTOMATION_NUDGE_CLIENT_ID` and `AUTOMATION_NUDGE_PRIVATE_KEY` access from that repository.
 3. If `owners-bot` and `merge-bot` are on `selected`, remove the repository from both installations.
 4. Purge historical runs on `<org>/automation-runner` if offboarding for security reasons:

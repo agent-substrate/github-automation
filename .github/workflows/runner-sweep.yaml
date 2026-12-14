@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # Reusable workflow executed inside an organization's locked-down automation-runner
-# repository to periodically sweep active installed repositories not excluded in
+# repository to periodically sweep active installed repositories enrolled in
 # repos.json and dequeue queued PRs whose OWNERS approval or hold state changed.
 name: runner-sweep
 on:

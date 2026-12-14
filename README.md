@@ -6,7 +6,7 @@ Go CLI and reusable GitHub Actions workflows for PR automation across Agent Subs
 - `retest`: handles `/retest` and `/ok-to-test` comments authorized via live `OWNERS` (`GITHUB_TOKEN` only, no extra secrets).
 - `owners-check`: evaluates path-scoped `OWNERS` approvals against live `refs/heads/<base_ref>` and reports the pinned `owners` Check Run via `substrate-owners-bot`.
 - `merge-queue`: enqueues approved pull requests pinned to `expectedHeadOid`, handles `/enqueue` comments fetched live by comment ID and authorized via default-branch `OWNERS`, and dequeues on `DO NOT MERGE`, draft, or revoked approval via `substrate-merge-bot`.
-- `runner-config`: validates `automation-runner`'s default-in `repos.json`, filters installed or org repositories against `exclude`, and resolves untrusted `workflow_dispatch` inputs.
+- `runner-config`: validates `automation-runner`'s opt-in `repos.json`, selects enrolled active public repositories, and resolves untrusted `workflow_dispatch` inputs.
 
 `owners-check` and `merge-queue` run exclusively from an org-admin-only `automation-runner` repository ([`agent-substrate/automation-runner`](https://github.com/agent-substrate/automation-runner) and [`agent-substrate-plugins/automation-runner`](https://github.com/agent-substrate-plugins/automation-runner)) holding the `owners-bot` and `merge-bot` keys. Managed repositories only call `nudge.yaml` with an `actions:write`-only doorbell App installed on `automation-runner`.
 

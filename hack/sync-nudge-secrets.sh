@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # Syncs AUTOMATION_NUDGE_* org Actions secret selected repositories to match
-# active non-excluded org repositories derived from automation-runner repos.json.
+# enrolled active public org repositories derived from automation-runner repos.json.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
