@@ -90,7 +90,7 @@ jobs:
       - name: Build github-automation
         run: |
           set -euo pipefail
-          CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -trimpath -buildvcs=false \
+          CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w" \
             -o "${RUNNER_TEMP}/github-automation" ./cmd/github-automation
       - name: Run pr-gate
         env:

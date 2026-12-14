@@ -15,7 +15,7 @@ options:
   no_parent_owners: false
 ```
 
-- Only a single YAML document is allowed per file, and unknown fields are rejected.
+- Only a single document is allowed per file. Duplicate keys, unknown fields, YAML anchors and aliases, tabs in indentation, and YAML 1.1 booleans (`yes`/`no`) are rejected.
 - Usernames must be 1 to 39 characters of ASCII letters, digits, single hyphens (no `--`), or underscores, starting and ending with a letter or digit. `@mentions`, `org/team` handles, `[bot]` accounts, and surrounding whitespace fail closed.
 - Handles are normalized to lowercase, deduplicated, and sorted.
 - Symlinks and other non-regular git entries named `OWNERS` (`mode != 100644`) are rejected.

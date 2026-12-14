@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -28,44 +27,242 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	gh "github.com/agent-substrate/github-automation/internal/github"
-	"gopkg.in/yaml.v3"
 )
 
 // Config represents a single OWNERS file
 // No OWNERS_ALIASES or GitHub teams are supported.
 type Config struct {
-	Approvers []string `yaml:"approvers"`
-	Reviewers []string `yaml:"reviewers"`
-	Options   Options  `yaml:"options"`
+	Approvers []string
+	Reviewers []string
+	Options   Options
 }
 
 // Options configures inheritance for a single OWNERS file
 type Options struct {
-	NoParentOwners bool `yaml:"no_parent_owners"`
+	NoParentOwners bool
 }
+
+const maxOwnersFileBytes = 1 << 20 // 1 MiB
 
 // GitHub usernames are 1-39 chars, alphanumeric or single hyphens, no leading/trailing hyphen.
 // We also allow underscores for enterprise-managed user handles, while rejecting
 // slashes (teams), @ prefixes, brackets (bots), and whitespace.
 var validUsernameRE = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9_-]{0,37}[a-zA-Z0-9])?$`)
 
-// Parse parses and validates a single OWNERS YAML document
+type parseSection int
+
+const (
+	sectionNone parseSection = iota
+	sectionApprovers
+	sectionReviewers
+	sectionOptions
+)
+
+// Parse parses and validates a single OWNERS document using a strict YAML subset.
+// Supports only top-level approvers, reviewers, and options (no_parent_owners),
+// rejecting anchors, aliases, merge keys, multi-document files, tabs, duplicate keys,
+// and unknown fields.
 func Parse(data []byte) (Config, error) {
-	var cfg Config
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.KnownFields(true)
-	if err := dec.Decode(&cfg); err != nil {
-		if errors.Is(err, io.EOF) {
-			return Config{}, nil
-		}
-		return Config{}, fmt.Errorf("failed to parse OWNERS yaml: %w", err)
+	if len(data) > maxOwnersFileBytes {
+		return Config{}, fmt.Errorf("OWNERS file exceeds %d bytes", maxOwnersFileBytes)
 	}
-	// reject multi-document YAML so extra documents can't be smuggled past review
-	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return Config{}, fmt.Errorf("OWNERS file must contain a single yaml document")
+	if bytes.IndexByte(data, 0) >= 0 {
+		return Config{}, errors.New("OWNERS file contains NUL byte")
+	}
+	if !utf8.Valid(data) {
+		return Config{}, errors.New("OWNERS file must be valid UTF-8")
+	}
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	if strings.ContainsRune(text, '\r') {
+		return Config{}, errors.New("OWNERS file contains bare carriage return")
+	}
+
+	var (
+		cfg                Config
+		section            = sectionNone
+		sectionAllowsBlock bool
+		seqIndent          = -1
+		optIndent          = -1
+		seenDocStart       bool
+		seenDocEnd         bool
+		seenAnyContent     bool
+		seenApprovers      bool
+		seenReviewers      bool
+		seenOptions        bool
+		seenNoParent       bool
+	)
+
+	lines := strings.Split(text, "\n")
+	for i, rawLine := range lines {
+		lineNum := i + 1
+		if strings.Trim(rawLine, " \t") == "" {
+			continue
+		}
+		indent := 0
+		for indent < len(rawLine) && rawLine[indent] == ' ' {
+			indent++
+		}
+		if indent < len(rawLine) && rawLine[indent] == '\t' {
+			return Config{}, fmt.Errorf("failed to parse OWNERS line %d: tabs are not allowed for indentation", lineNum)
+		}
+		trimmed := rawLine[indent:]
+		if trimmed[0] == '#' {
+			continue
+		}
+		if seenDocEnd {
+			return Config{}, fmt.Errorf("OWNERS file must contain a single yaml document (unexpected content on line %d)", lineNum)
+		}
+		if indent == 0 && isDocMarker(trimmed, "---") {
+			if seenDocStart || seenAnyContent {
+				return Config{}, errors.New("OWNERS file must contain a single yaml document")
+			}
+			if !isBlankOrComment(trimmed[3:]) {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: unexpected content after ---", lineNum)
+			}
+			seenDocStart = true
+			continue
+		}
+		if indent == 0 && isDocMarker(trimmed, "...") {
+			if !isBlankOrComment(trimmed[3:]) {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: unexpected content after ...", lineNum)
+			}
+			seenDocEnd = true
+			continue
+		}
+		seenAnyContent = true
+
+		// Block sequence item ("- handle").
+		if trimmed[0] == '-' && (len(trimmed) == 1 || trimmed[1] == ' ' || trimmed[1] == '\t') {
+			if !sectionAllowsBlock || (section != sectionApprovers && section != sectionReviewers) {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: unexpected list item", lineNum)
+			}
+			if seqIndent == -1 {
+				seqIndent = indent
+			} else if indent != seqIndent {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: inconsistent list indentation", lineNum)
+			}
+			if len(trimmed) == 1 {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: empty list item", lineNum)
+			}
+			handle, err := parseScalarHandle(trimmed[1:])
+			if err != nil {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: %w", lineNum, err)
+			}
+			if section == sectionApprovers {
+				cfg.Approvers = append(cfg.Approvers, handle)
+			} else {
+				cfg.Reviewers = append(cfg.Reviewers, handle)
+			}
+			continue
+		}
+
+		// Indented key under options:.
+		if indent > 0 {
+			if !sectionAllowsBlock || section != sectionOptions {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: unexpected indentation", lineNum)
+			}
+			if optIndent == -1 {
+				optIndent = indent
+			} else if indent != optIndent {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: inconsistent options indentation", lineNum)
+			}
+			key, val, ok := strings.Cut(trimmed, ":")
+			if !ok {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: expected key: value under options", lineNum)
+			}
+			if val != "" && val[0] != ' ' && val[0] != '\t' {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: expected space after ':'", lineNum)
+			}
+			if key != "no_parent_owners" {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: unknown option %q", lineNum, key)
+			}
+			if seenNoParent {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: duplicate option %q", lineNum, key)
+			}
+			seenNoParent = true
+			rawBool := strings.TrimSpace(stripInlineComment(val))
+			switch rawBool {
+			case "true":
+				cfg.Options.NoParentOwners = true
+			case "false":
+				cfg.Options.NoParentOwners = false
+			default:
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: invalid boolean %q for no_parent_owners", lineNum, rawBool)
+			}
+			continue
+		}
+
+		// Top-level mapping key (indent == 0).
+		section = sectionNone
+		sectionAllowsBlock = false
+		seqIndent = -1
+		optIndent = -1
+
+		key, val, ok := strings.Cut(trimmed, ":")
+		if !ok {
+			return Config{}, fmt.Errorf("failed to parse OWNERS line %d: expected top-level key", lineNum)
+		}
+		if val != "" && val[0] != ' ' && val[0] != '\t' {
+			return Config{}, fmt.Errorf("failed to parse OWNERS line %d: expected space after ':'", lineNum)
+		}
+		val = strings.TrimLeft(val, " \t")
+
+		switch key {
+		case "approvers":
+			if seenApprovers {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: duplicate field %q", lineNum, key)
+			}
+			seenApprovers = true
+			section = sectionApprovers
+			if isBlankOrComment(val) {
+				sectionAllowsBlock = true
+			} else if strings.HasPrefix(val, "[") {
+				handles, err := parseFlowHandles(val)
+				if err != nil {
+					return Config{}, fmt.Errorf("failed to parse OWNERS line %d: %w", lineNum, err)
+				}
+				cfg.Approvers = handles
+			} else {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: invalid value for approvers", lineNum)
+			}
+		case "reviewers":
+			if seenReviewers {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: duplicate field %q", lineNum, key)
+			}
+			seenReviewers = true
+			section = sectionReviewers
+			if isBlankOrComment(val) {
+				sectionAllowsBlock = true
+			} else if strings.HasPrefix(val, "[") {
+				handles, err := parseFlowHandles(val)
+				if err != nil {
+					return Config{}, fmt.Errorf("failed to parse OWNERS line %d: %w", lineNum, err)
+				}
+				cfg.Reviewers = handles
+			} else {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: invalid value for reviewers", lineNum)
+			}
+		case "options":
+			if seenOptions {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: duplicate field %q", lineNum, key)
+			}
+			seenOptions = true
+			section = sectionOptions
+			if isBlankOrComment(val) {
+				sectionAllowsBlock = true
+			} else if strings.HasPrefix(val, "{") {
+				if err := parseEmptyFlowMap(val); err != nil {
+					return Config{}, fmt.Errorf("failed to parse OWNERS line %d: %w", lineNum, err)
+				}
+			} else {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: invalid value for options", lineNum)
+			}
+		default:
+			return Config{}, fmt.Errorf("failed to parse OWNERS line %d: unknown field %q", lineNum, key)
+		}
 	}
 
 	var err error
@@ -81,6 +278,131 @@ func Parse(data []byte) (Config, error) {
 		return Config{}, fmt.Errorf("OWNERS file with no_parent_owners must list at least one approver")
 	}
 	return cfg, nil
+}
+
+func isBlankOrComment(s string) bool {
+	s = strings.TrimLeft(s, " \t")
+	return s == "" || s[0] == '#'
+}
+
+func isDocMarker(s, marker string) bool {
+	return strings.HasPrefix(s, marker) && (len(s) == len(marker) || s[len(marker)] == ' ' || s[len(marker)] == '\t')
+}
+
+func stripInlineComment(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '#' && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t') {
+			return s[:i]
+		}
+	}
+	return s
+}
+
+func validTrailingAfterToken(after string) bool {
+	if after == "" {
+		return true
+	}
+	return (after[0] == ' ' || after[0] == '\t') && isBlankOrComment(after)
+}
+
+func parseScalarHandle(raw string) (string, error) {
+	s := strings.TrimLeft(raw, " \t")
+	if s == "" || s[0] == '#' {
+		return "", errors.New("empty list item")
+	}
+	if s[0] == '"' || s[0] == '\'' {
+		quote := s[0]
+		end := strings.IndexByte(s[1:], quote)
+		if end < 0 {
+			return "", errors.New("unterminated quoted string")
+		}
+		val := s[1 : 1+end]
+		if !validTrailingAfterToken(s[2+end:]) {
+			return "", errors.New("unexpected trailing content after quoted handle")
+		}
+		return val, nil
+	}
+	val := strings.TrimRight(stripInlineComment(s), " \t")
+	if val == "" {
+		return "", errors.New("empty list item")
+	}
+	return val, nil
+}
+
+func parseFlowHandles(raw string) ([]string, error) {
+	i := 1 // skip '['
+	for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') {
+		i++
+	}
+	if i < len(raw) && raw[i] == ']' {
+		if !validTrailingAfterToken(raw[i+1:]) {
+			return nil, errors.New("unexpected trailing content after flow sequence")
+		}
+		return nil, nil
+	}
+	var out []string
+	for {
+		for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') {
+			i++
+		}
+		if i >= len(raw) {
+			return nil, errors.New("unterminated flow sequence")
+		}
+		var val string
+		if raw[i] == '"' || raw[i] == '\'' {
+			quote := raw[i]
+			end := strings.IndexByte(raw[i+1:], quote)
+			if end < 0 {
+				return nil, errors.New("unterminated quoted handle in flow sequence")
+			}
+			val = raw[i+1 : i+1+end]
+			i += 2 + end
+		} else {
+			start := i
+			for i < len(raw) && raw[i] != ',' && raw[i] != ']' {
+				if raw[i] == '[' || raw[i] == '{' || raw[i] == '}' || raw[i] == '"' || raw[i] == '\'' || raw[i] == '#' {
+					return nil, errors.New("unexpected syntax in flow sequence")
+				}
+				i++
+			}
+			val = strings.TrimRight(raw[start:i], " \t")
+			if val == "" {
+				return nil, errors.New("empty entry in flow sequence")
+			}
+		}
+		out = append(out, val)
+		for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') {
+			i++
+		}
+		if i >= len(raw) {
+			return nil, errors.New("unterminated flow sequence")
+		}
+		switch raw[i] {
+		case ',':
+			i++
+		case ']':
+			if !validTrailingAfterToken(raw[i+1:]) {
+				return nil, errors.New("unexpected trailing content after flow sequence")
+			}
+			return out, nil
+		default:
+			return nil, errors.New("unexpected character in flow sequence")
+		}
+	}
+}
+
+func parseEmptyFlowMap(raw string) error {
+	i := 1 // skip '{'
+	for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') {
+		i++
+	}
+	if i >= len(raw) || raw[i] != '}' {
+		return errors.New("only empty flow mapping {} is supported for options")
+	}
+	if !validTrailingAfterToken(raw[i+1:]) {
+		return errors.New("unexpected trailing content after options mapping")
+	}
+	return nil
 }
 
 func normalizeHandles(field string, raw []string) ([]string, error) {

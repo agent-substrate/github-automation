@@ -213,7 +213,7 @@ jobs:
           (
             cd automation
             CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local \
-              go build -mod=readonly -trimpath -buildvcs=false \
+              go build -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w" \
               -o "${bin}" ./cmd/github-automation
           )
           printf '%s  %s\n' "${BINARY_SHA256}" "${bin}" | sha256sum -c -

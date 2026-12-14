@@ -36,7 +36,7 @@ Target repositories never hold `owners-bot` or `merge-bot` credentials. When an 
 
 ### Release And Runner Supply-Chain Boundary
 
-- `.github/workflows/release.yaml` validates that `github.ref` matches `refs/tags/vX.Y.Z` and that `github.sha` is an ancestor of `refs/heads/main`, checks out `github.sha` directly, builds a static `linux/amd64` binary with `-trimpath -buildvcs=false`, and publishes it into an immutable GitHub Release.
+- `.github/workflows/release.yaml` validates that `github.ref` matches `refs/tags/vX.Y.Z` and that `github.sha` is an ancestor of `refs/heads/main`, checks out `github.sha` directly, builds a static `linux/amd64` binary with `-trimpath -buildvcs=false -ldflags="-s -w"`, and publishes it into an immutable GitHub Release.
 - `automation-runner` pins `uses:` to a 40-character lowercase commit SHA together with `binary_tag`, `binary_sha256`, and `owners_app_id`. Runtime jobs download the release binary into a fresh directory under `RUNNER_TEMP`, check it is a regular non-symlink file matching `binary_sha256`, and `chmod 0500` it before invoking `runner-config` or minting any App token.
 - `examples/caller-workflows/runner-verify.yaml` runs on PRs and pushes to `automation-runner` `main`. It rejects extra workflow files and duplicate YAML keys (including YAML 1.1 `on:` vs `"on":`), validates trigger/permission/secret/guard invariants, confirms `refs/tags/<binary_tag>` peels to the pinned SHA on `origin/main`, checks the published release asset digest, rebuilds the pinned commit from source to reproduce `binary_sha256`, and runs `runner-config validate`.
 
