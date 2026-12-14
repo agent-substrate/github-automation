@@ -170,7 +170,7 @@ jobs:
           case "${EVENT_NAME}" in
             schedule)
               # Stagger across enrolled repos to avoid simultaneous multi-repo dispatch races.
-              delay="$(( $(printf '%s/%s' "${OWNER}" "${REPO}" | cksum | awk '{print $1}') % 120 ))"
+              delay="$(( $(printf '%s' "${GITHUB_REPOSITORY}" | cksum | awk '{print $1}') % 120 ))"
               if [[ "${delay}" -gt 0 ]]; then
                 sleep "${delay}"
               fi

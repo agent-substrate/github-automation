@@ -15,7 +15,7 @@
 # Copy to .github/workflows/sweep.yaml on the default branch of automation-runner.
 # Pin uses to the same 40-character commit SHA, binary_tag, binary_sha256, and owners_app_id as reconcile.yaml.
 # Triggered only via workflow_dispatch (from reconcile.yaml's sweep-fallback job and daily enrolled-repo
-# automation-nudge crons) so GitHub's 60-day public-repo schedule auto-disable never disables it.
+# automation-sweep-nudge crons) so GitHub's 60-day public-repo schedule auto-disable never disables it.
 name: sweep
 run-name: "sweep (${{ inputs.since }})"
 on:
