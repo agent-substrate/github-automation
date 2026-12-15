@@ -32,8 +32,8 @@ For full reference details, see [docs/using.md](using.md), [docs/owners.md](owne
 
 `OWNERS` uses a strict subset of Prow's format:
 
-- **Supported fields:** `approvers`, `reviewers`, and `options.no_parent_owners`.
-- **Not supported (rejected):** `OWNERS_ALIASES` (any PR adding a root `OWNERS_ALIASES` fails the `owners` check rather than silently ignoring it), `filters`, `labels`, `emeritus_approvers`, `emeritus_reviewers`, GitHub teams (`org/team`), `@mentions`, and `[bot]` accounts.
+- **Supported fields:** `approvers`, `reviewers`, `emeritus_approvers`, `emeritus_reviewers`, and `options.no_parent_owners`. (`emeritus_approvers` and `emeritus_reviewers` are documentary only and grant no permissions.)
+- **Not supported (rejected):** `OWNERS_ALIASES` (any PR adding a root `OWNERS_ALIASES` fails the `owners` check rather than silently ignoring it), `filters`, `labels`, GitHub teams (`org/team`), `@mentions`, and `[bot]` accounts.
 - **Subdirectory `OWNERS` delegation:** Approvers in a directory can approve adding or editing `OWNERS` files in their directory and subdirectories (with normal non-self review), same as Prow. Root `OWNERS`, `.github`, and everything under `.github/` always require a root `OWNERS` approver. Unlike Prow, root approvers always remain eligible on every `OWNERS` file even under `options.no_parent_owners: true`, so a subdirectory with a sole or departed approver can still be updated without admin bypass.
 - **PR-time validation:** `owners-check` validates any added or modified `OWNERS` file in the PR head before merge, so broken syntax, unsupported Prow fields, or symlinks fail the `owners` check on the PR instead of breaking the repository.
 - **Vendored `OWNERS`:** `vendor/<subdir>/...` and `node_modules/**` `OWNERS` files are ignored automatically and inherit enclosing directory ownership (`vendor/OWNERS` still applies).

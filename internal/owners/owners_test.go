@@ -535,7 +535,7 @@ func TestLoadFromBranchModeAndAncestorScoping(t *testing.T) {
 				"OWNERS":                         []byte("approvers:\n  - root\n"),
 				"vendor/OWNERS":                  []byte("approvers:\n  - depowner\n"),
 				"vendor/k8s.io/client-go/OWNERS": []byte("approvers:\n  - upstream\nlabels:\n  - sig/api\n"),
-				"tools/foo/vendor/dep/OWNERS":    []byte("emeritus_approvers:\n  - old\n"),
+				"tools/foo/vendor/dep/OWNERS":    []byte("filters:\n  .*:\n    approvers:\n      - old\n"),
 				"node_modules/OWNERS":            []byte("unknown_field: true\n"),
 			},
 		}
@@ -774,9 +774,44 @@ func TestValidateChangedOwners(t *testing.T) {
 	}
 	// Invalid subdirectory OWNERS syntax fails.
 	rBadSub := baseReader()
-	rBadSub.files["pkg/OWNERS"] = []byte("emeritus_approvers:\n  - alice\n")
+	rBadSub.files["pkg/OWNERS"] = []byte("labels:\n  - area/net\n")
 	if err := ValidateChangedOwners(context.Background(), rBadSub, "o", "r", "head1", []string{"pkg/OWNERS"}); err == nil {
 		t.Fatal("expected invalid subdirectory OWNERS syntax to fail")
+	}
+	// Emeritus fields are valid documentary syntax and grant no permissions.
+	rEmeritus := baseReader()
+	rEmeritus.files["pkg/OWNERS"] = []byte("approvers:\n  - alice\nemeritus_approvers:\n  - OldLead\nemeritus_reviewers: [FormerRev]\n")
+	if err := ValidateChangedOwners(context.Background(), rEmeritus, "o", "r", "head1", []string{"pkg/OWNERS"}); err != nil {
+		t.Fatalf("expected emeritus_approvers/emeritus_reviewers to pass validation, got %v", err)
+	}
+	rOnlyEmeritusRoot := baseReader()
+	rOnlyEmeritusRoot.files["OWNERS"] = []byte("emeritus_approvers:\n  - oldlead\n")
+	if err := ValidateChangedOwners(context.Background(), rOnlyEmeritusRoot, "o", "r", "head1", []string{"OWNERS"}); err == nil {
+		t.Fatal("expected root OWNERS with only emeritus_approvers (no active approvers) to fail")
+	}
+	rawEm := []byte("approvers:\n  - alice\nemeritus_approvers:\n  - OldLead\nemeritus_reviewers: [FormerRev]\n")
+	cfgEm, err := Parse(rawEm)
+	if err != nil {
+		t.Fatalf("unexpected Parse error with emeritus fields: %v", err)
+	}
+	if !slices.Equal(cfgEm.EmeritusApprovers, []string{"oldlead"}) || !slices.Equal(cfgEm.EmeritusReviewers, []string{"formerrev"}) {
+		t.Fatalf("unexpected emeritus fields: %+v", cfgEm)
+	}
+	treeEm, err := NewTree(map[string][]byte{"OWNERS": rawEm})
+	if err != nil {
+		t.Fatalf("NewTree failed: %v", err)
+	}
+	if treeEm.IsAnyMember("oldlead") || treeEm.IsAnyMember("formerrev") || treeEm.IsRootApprover("oldlead") || slices.Contains(treeEm.ApproversForPath("main.go"), "oldlead") {
+		t.Fatal("emeritus_approvers and emeritus_reviewers must grant zero permissions")
+	}
+	if _, err := Parse([]byte("emeritus_approvers:\n  - @bad\n")); err == nil {
+		t.Fatal("expected invalid handle in emeritus_approvers to fail")
+	}
+	if _, err := Parse([]byte("emeritus_approvers:\n  - a\nemeritus_approvers:\n  - b\n")); err == nil {
+		t.Fatal("expected duplicate emeritus_approvers to fail")
+	}
+	if _, err := Parse([]byte("emeritus_approvers:\n  - a\noptions:\n  no_parent_owners: true\n")); err == nil {
+		t.Fatal("expected no_parent_owners with only emeritus_approvers to fail")
 	}
 	// Symlink subdirectory OWNERS fails.
 	rSym := baseReader()
@@ -787,7 +822,7 @@ func TestValidateChangedOwners(t *testing.T) {
 	// Adding root OWNERS_ALIASES fails with *ValidationError; deleting it passes.
 	rAlias := baseReader()
 	rAlias.dirTrees["head1"] = append(rAlias.dirTrees["head1"], gh.TreeEntry{Path: "OWNERS_ALIASES", Type: "blob", Mode: "100644", SHA: "b-a"})
-	err := ValidateChangedOwners(context.Background(), rAlias, "o", "r", "head1", []string{"OWNERS_ALIASES"})
+	err = ValidateChangedOwners(context.Background(), rAlias, "o", "r", "head1", []string{"OWNERS_ALIASES"})
 	var valErr *ValidationError
 	if !errors.As(err, &valErr) {
 		t.Fatalf("expected *ValidationError for adding OWNERS_ALIASES, got %v", err)

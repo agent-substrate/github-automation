@@ -11,11 +11,16 @@ approvers:
   - BenTheElder
 reviewers:
   - someone
+emeritus_approvers:
+  - past-approver
+emeritus_reviewers:
+  - past-reviewer
 options:
   no_parent_owners: false
 ```
 
-- Only a single document is allowed per file. Duplicate keys, unknown fields (including Prow fields such as `labels`, `emeritus_approvers`, `emeritus_reviewers`, and `filters`), YAML anchors and aliases, tabs in indentation or after `-`, control/format/Unicode line-separator characters (including UTF-8 BOM), unquoted `null`/`~`, multiline flow sequences, trailing commas in flow sequences, inline `options: {no_parent_owners: true}`, and non-lowercase booleans (`True`/`yes`/`no`) are rejected.
+- Only a single document is allowed per file. Duplicate keys, unknown fields (including Prow fields such as `labels` and `filters`), YAML anchors and aliases, tabs in indentation or after `-`, control/format/Unicode line-separator characters (including UTF-8 BOM), unquoted `null`/`~`, multiline flow sequences, trailing commas in flow sequences, inline `options: {no_parent_owners: true}`, and non-lowercase booleans (`True`/`yes`/`no`) are rejected.
+- `emeritus_approvers` and `emeritus_reviewers` are optional documentary fields. They use the same strict username validation as `approvers` and `reviewers`, but grant no approval, slash-command, or `pr-gate` permissions (and do not satisfy root `OWNERS` or `no_parent_owners` approver requirements).
 - `OWNERS_ALIASES` is not supported. Any PR adding a root `OWNERS_ALIASES` file (or any repo containing one) fails the `owners` check, preventing confusion for Prow users and stopping alias names from being treated as literal GitHub usernames.
 - Usernames must be 1 to 39 characters of ASCII letters, digits, single hyphens (no `--`), or underscores, starting and ending with a letter or digit. `@mentions`, `org/team` handles, `[bot]` accounts, and surrounding whitespace fail closed.
 - Handles are normalized to lowercase, deduplicated, and sorted.

@@ -537,7 +537,7 @@ func TestOwnersCheckRules(t *testing.T) {
 			Commits: 1, ChangedFiles: 1,
 		}
 		fcBad.files[7] = []gh.PullRequestFile{{Filename: "pkg/net/OWNERS"}}
-		fcBad.owners["head7"] = map[string][]byte{"pkg/net/OWNERS": []byte("emeritus_approvers:\n  - netowner\n")}
+		fcBad.owners["head7"] = map[string][]byte{"pkg/net/OWNERS": []byte("labels:\n  - area/net\n")}
 		fcBad.reviews[7] = []gh.Review{{ID: 1, User: gh.User{ID: 20, Login: "netowner"}, State: "APPROVED", CommitID: "head7", SubmittedAt: "2026-12-09T01:00:00Z"}}
 
 		resBad, err := Run(context.Background(), fcBad, Options{Owner: "o", Repo: "r", PRNumber: 7})

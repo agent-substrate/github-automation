@@ -35,10 +35,13 @@ import (
 
 // Config represents a single OWNERS file
 // No OWNERS_ALIASES or GitHub teams are supported.
+// EmeritusApprovers and EmeritusReviewers are documentary only and grant no permissions.
 type Config struct {
-	Approvers []string
-	Reviewers []string
-	Options   Options
+	Approvers         []string
+	Reviewers         []string
+	EmeritusApprovers []string
+	EmeritusReviewers []string
+	Options           Options
 }
 
 // Options configures inheritance for a single OWNERS file
@@ -59,13 +62,15 @@ const (
 	sectionNone parseSection = iota
 	sectionApprovers
 	sectionReviewers
+	sectionEmeritusApprovers
+	sectionEmeritusReviewers
 	sectionOptions
 )
 
 // Parse parses and validates a single OWNERS document using a strict YAML subset.
-// Supports only top-level approvers, reviewers, and options (no_parent_owners),
-// rejecting anchors, aliases, merge keys, multi-document files, tabs, duplicate keys,
-// and unknown fields.
+// Supports only top-level approvers, reviewers, emeritus_approvers, emeritus_reviewers,
+// and options (no_parent_owners), rejecting anchors, aliases, merge keys, multi-document
+// files, tabs, duplicate keys, and unknown fields.
 func Parse(data []byte) (Config, error) {
 	if len(data) > maxOwnersFileBytes {
 		return Config{}, fmt.Errorf("OWNERS file exceeds %d bytes", maxOwnersFileBytes)
@@ -87,18 +92,20 @@ func Parse(data []byte) (Config, error) {
 	}
 
 	var (
-		cfg                Config
-		section            = sectionNone
-		sectionAllowsBlock bool
-		seqIndent          = -1
-		optIndent          = -1
-		seenDocStart       bool
-		seenDocEnd         bool
-		seenAnyContent     bool
-		seenApprovers      bool
-		seenReviewers      bool
-		seenOptions        bool
-		seenNoParent       bool
+		cfg                   Config
+		section               = sectionNone
+		sectionAllowsBlock    bool
+		seqIndent             = -1
+		optIndent             = -1
+		seenDocStart          bool
+		seenDocEnd            bool
+		seenAnyContent        bool
+		seenApprovers         bool
+		seenReviewers         bool
+		seenEmeritusApprovers bool
+		seenEmeritusReviewers bool
+		seenOptions           bool
+		seenNoParent          bool
 	)
 
 	lines := strings.Split(text, "\n")
@@ -142,7 +149,9 @@ func Parse(data []byte) (Config, error) {
 
 		// Block sequence item ("- handle").
 		if trimmed[0] == '-' && (len(trimmed) == 1 || trimmed[1] == ' ' || trimmed[1] == '\t') {
-			if !sectionAllowsBlock || (section != sectionApprovers && section != sectionReviewers) {
+			isHandleSection := section == sectionApprovers || section == sectionReviewers ||
+				section == sectionEmeritusApprovers || section == sectionEmeritusReviewers
+			if !sectionAllowsBlock || !isHandleSection {
 				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: unexpected list item", lineNum)
 			}
 			if seqIndent == -1 {
@@ -160,10 +169,15 @@ func Parse(data []byte) (Config, error) {
 			if err != nil {
 				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: %w", lineNum, err)
 			}
-			if section == sectionApprovers {
+			switch section {
+			case sectionApprovers:
 				cfg.Approvers = append(cfg.Approvers, handle)
-			} else {
+			case sectionReviewers:
 				cfg.Reviewers = append(cfg.Reviewers, handle)
+			case sectionEmeritusApprovers:
+				cfg.EmeritusApprovers = append(cfg.EmeritusApprovers, handle)
+			case sectionEmeritusReviewers:
+				cfg.EmeritusReviewers = append(cfg.EmeritusReviewers, handle)
 			}
 			continue
 		}
@@ -253,6 +267,40 @@ func Parse(data []byte) (Config, error) {
 			} else {
 				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: invalid value for reviewers", lineNum)
 			}
+		case "emeritus_approvers":
+			if seenEmeritusApprovers {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: duplicate field %q", lineNum, key)
+			}
+			seenEmeritusApprovers = true
+			section = sectionEmeritusApprovers
+			if isBlankOrComment(val) {
+				sectionAllowsBlock = true
+			} else if strings.HasPrefix(val, "[") {
+				handles, err := parseFlowHandles(val)
+				if err != nil {
+					return Config{}, fmt.Errorf("failed to parse OWNERS line %d: %w", lineNum, err)
+				}
+				cfg.EmeritusApprovers = handles
+			} else {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: invalid value for emeritus_approvers", lineNum)
+			}
+		case "emeritus_reviewers":
+			if seenEmeritusReviewers {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: duplicate field %q", lineNum, key)
+			}
+			seenEmeritusReviewers = true
+			section = sectionEmeritusReviewers
+			if isBlankOrComment(val) {
+				sectionAllowsBlock = true
+			} else if strings.HasPrefix(val, "[") {
+				handles, err := parseFlowHandles(val)
+				if err != nil {
+					return Config{}, fmt.Errorf("failed to parse OWNERS line %d: %w", lineNum, err)
+				}
+				cfg.EmeritusReviewers = handles
+			} else {
+				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: invalid value for emeritus_reviewers", lineNum)
+			}
 		case "options":
 			if seenOptions {
 				return Config{}, fmt.Errorf("failed to parse OWNERS line %d: duplicate field %q", lineNum, key)
@@ -279,6 +327,14 @@ func Parse(data []byte) (Config, error) {
 		return Config{}, err
 	}
 	cfg.Reviewers, err = normalizeHandles("reviewers", cfg.Reviewers)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.EmeritusApprovers, err = normalizeHandles("emeritus_approvers", cfg.EmeritusApprovers)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.EmeritusReviewers, err = normalizeHandles("emeritus_reviewers", cfg.EmeritusReviewers)
 	if err != nil {
 		return Config{}, err
 	}
