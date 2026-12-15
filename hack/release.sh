@@ -24,6 +24,17 @@ DEFAULT_RUNNER_REPOS=(
   "agent-substrate-plugins/automation-runner"
 )
 
+CLEANUP_DIRS=()
+cleanup() {
+  if [[ "${#CLEANUP_DIRS[@]}" -gt 0 ]]; then
+    local d
+    for d in "${CLEANUP_DIRS[@]}"; do
+      [[ -n "${d}" ]] && rm -rf -- "${d}"
+    done
+  fi
+}
+trap cleanup EXIT
+
 usage() {
   cat <<'EOF'
 Usage:
@@ -315,41 +326,35 @@ open_runner_bump_pr() {
   branch="bump-${tag#v}"
   branch="${branch//./-}"
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/bump-runner.XXXXXX")"
+  CLEANUP_DIRS+=("${tmp_dir}")
   body_file="${tmp_dir}/pr-body.md"
 
-  if ! (
-    set -euo pipefail
-    git clone --quiet "https://github.com/${runner_repo}.git" "${tmp_dir}/repo"
-    git -C "${tmp_dir}/repo" checkout --quiet -b "${branch}"
-    if [[ "${sync_verify}" == "true" ]]; then
-      cmd_bump_runner "${tag}" --repo "${repo}" --runner-dir "${tmp_dir}/repo" --sync-verify
-    else
-      cmd_bump_runner "${tag}" --repo "${repo}" --runner-dir "${tmp_dir}/repo"
-    fi
-    if [[ -z "$(git -C "${tmp_dir}/repo" status --porcelain)" ]]; then
-      printf '%s is already at %s, skipping PR\n' "${runner_repo}" "${tag}"
-      exit 0
-    fi
-    git -C "${tmp_dir}/repo" add .github/workflows/reconcile.yaml .github/workflows/sweep.yaml
-    if [[ "${sync_verify}" == "true" ]]; then
-      git -C "${tmp_dir}/repo" add .github/workflows/verify.yaml
-    fi
-    git -C "${tmp_dir}/repo" commit -s -m "bump github-automation to ${tag}"
-    git -C "${tmp_dir}/repo" push origin "HEAD:refs/heads/${branch}"
-    cat > "${body_file}" <<EOF
+  git clone --quiet "https://github.com/${runner_repo}.git" "${tmp_dir}/repo"
+  git -C "${tmp_dir}/repo" checkout --quiet -b "${branch}"
+  if [[ "${sync_verify}" == "true" ]]; then
+    cmd_bump_runner "${tag}" --repo "${repo}" --runner-dir "${tmp_dir}/repo" --sync-verify
+  else
+    cmd_bump_runner "${tag}" --repo "${repo}" --runner-dir "${tmp_dir}/repo"
+  fi
+  if [[ -z "$(git -C "${tmp_dir}/repo" status --porcelain)" ]]; then
+    printf '%s is already at %s, skipping PR\n' "${runner_repo}" "${tag}"
+    return 0
+  fi
+  git -C "${tmp_dir}/repo" add .github/workflows/reconcile.yaml .github/workflows/sweep.yaml
+  if [[ "${sync_verify}" == "true" ]]; then
+    git -C "${tmp_dir}/repo" add .github/workflows/verify.yaml
+  fi
+  git -C "${tmp_dir}/repo" commit -s -m "bump github-automation to ${tag}"
+  git -C "${tmp_dir}/repo" push origin "HEAD:refs/heads/${branch}"
+  cat > "${body_file}" <<EOF
 Bumps \`${repo}\` workflow pins to immutable release \`${tag}\` (\`${RELEASE_COMMIT}\`, \`sha256:${RELEASE_SHA256}\`).
 EOF
-    gh pr create \
-      --repo "${runner_repo}" \
-      --base main \
-      --head "${branch}" \
-      --title "Bump github-automation to ${tag}" \
-      --body-file "${body_file}"
-  ); then
-    rm -rf "${tmp_dir}"
-    die "failed to open bump PR on ${runner_repo} for ${tag}"
-  fi
-  rm -rf "${tmp_dir}"
+  gh pr create \
+    --repo "${runner_repo}" \
+    --base main \
+    --head "${branch}" \
+    --title "Bump github-automation to ${tag}" \
+    --body-file "${body_file}"
 }
 
 cmd_bump_runner_pr() {
