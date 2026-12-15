@@ -279,6 +279,7 @@ jobs:
             "--github-output=${GITHUB_OUTPUT}"
       - name: Mint single-repo merge-bot token
         id: app-token
+        if: steps.cfg.outputs.run_merge_queue == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.MERGE_BOT_CLIENT_ID }}
@@ -291,6 +292,7 @@ jobs:
           permission-merge-queues: write
           permission-pull-requests: write
       - name: Dequeue ineligible queued PRs
+        if: steps.cfg.outputs.run_merge_queue == 'true'
         env:
           BIN: ${{ steps.bin.outputs.path }}
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}

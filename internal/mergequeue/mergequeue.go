@@ -299,6 +299,10 @@ func Run(ctx context.Context, client Client, opts Options) ([]PRAction, error) {
 			actions = append(actions, PRAction{PRNumber: num, Action: "noop", Reason: fmt.Sprintf("branch %q is not merge-queue managed", pr.Base.Ref)})
 			continue
 		}
+		if opts.NoEnqueue && !opts.ForceDequeue {
+			actions = append(actions, PRAction{PRNumber: pr.Number, Action: "noop", Reason: "merge-queue disabled by config"})
+			continue
+		}
 
 		queued, err := isQueued(pr.Base.Ref, pr.Number)
 		if err != nil {
@@ -424,10 +428,6 @@ func Run(ctx context.Context, client Client, opts Options) ([]PRAction, error) {
 		}
 		if opts.SweepQueued {
 			actions = append(actions, PRAction{PRNumber: pr.Number, Action: "noop", Reason: "not in merge queue"})
-			continue
-		}
-		if opts.NoEnqueue {
-			actions = append(actions, PRAction{PRNumber: pr.Number, Action: "noop", Reason: "enqueue disabled by config"})
 			continue
 		}
 		if !opts.ForceDequeue {
@@ -567,8 +567,6 @@ func isNotMergeableError(err error) bool {
 		"pull request is in unstable status",
 		"pull request is in dirty status",
 		"pull request is in unknown status",
-		"merge state status",
-		"cannot be merged",
 		"out-of-date",
 		"out of date",
 	} {

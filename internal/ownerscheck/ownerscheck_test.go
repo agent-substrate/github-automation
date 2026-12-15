@@ -17,6 +17,7 @@ package ownerscheck
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -42,8 +43,11 @@ type fakeClient struct {
 	openBySHAErr          error
 	openBySHACalls        int
 	matchingRefs          []gh.GitRef
+	matchingRefsSeq       [][]gh.GitRef
+	matchingRefsCalls     int
 	matchingRefsErr       error
 	lastMatchingRefPrefix string
+	listTreeNonRecCalls   int
 	files                 map[int][]gh.PullRequestFile
 	reviews               map[int][]gh.Review
 	baseRefChanged        map[int]time.Time
@@ -137,6 +141,7 @@ func (f *fakeClient) ListTree(_ context.Context, _, _, sha string) ([]gh.TreeEnt
 func (f *fakeClient) ListTreeNonRecursive(_ context.Context, _, _, treeSHA string) ([]gh.TreeEntry, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listTreeNonRecCalls++
 	// Derive non-recursive directory listing from f.owners[sha] using synthetic tree SHAs "<sha>:<dir>".
 	rootSHA, dir, hasDir := strings.Cut(treeSHA, ":")
 	m, ok := f.owners[rootSHA]
@@ -224,6 +229,14 @@ func (f *fakeClient) ListMatchingRefs(_ context.Context, _, _, prefix string) ([
 	f.lastMatchingRefPrefix = prefix
 	if f.matchingRefsErr != nil {
 		return nil, f.matchingRefsErr
+	}
+	if len(f.matchingRefsSeq) > 0 {
+		idx := f.matchingRefsCalls
+		f.matchingRefsCalls++
+		if idx >= len(f.matchingRefsSeq) {
+			idx = len(f.matchingRefsSeq) - 1
+		}
+		return slices.Clone(f.matchingRefsSeq[idx]), nil
 	}
 	return slices.Clone(f.matchingRefs), nil
 }
@@ -516,7 +529,7 @@ func TestOwnersCheckRules(t *testing.T) {
 			t.Fatalf("expected valid subdirectory OWNERS edit approved by directory approver, res=%+v err=%v", resSub, err)
 		}
 
-		// invalid subdirectory OWNERS syntax at PR head fails closed even with approval
+		// invalid subdirectory OWNERS syntax at PR head publishes completed/failure without failing Run/RunSweep
 		fcBad := baseFixture()
 		fcBad.prs[7] = &gh.PullRequest{
 			Number: 7, State: "open", User: gh.User{ID: 10, Login: "author"},
@@ -527,8 +540,15 @@ func TestOwnersCheckRules(t *testing.T) {
 		fcBad.owners["head7"] = map[string][]byte{"pkg/net/OWNERS": []byte("emeritus_approvers:\n  - netowner\n")}
 		fcBad.reviews[7] = []gh.Review{{ID: 1, User: gh.User{ID: 20, Login: "netowner"}, State: "APPROVED", CommitID: "head7", SubmittedAt: "2026-12-09T01:00:00Z"}}
 
-		if _, err := Run(context.Background(), fcBad, Options{Owner: "o", Repo: "r", PRNumber: 7}); err == nil {
-			t.Fatal("expected invalid subdirectory OWNERS syntax in PR head to fail closed")
+		resBad, err := Run(context.Background(), fcBad, Options{Owner: "o", Repo: "r", PRNumber: 7})
+		if err != nil {
+			t.Fatalf("expected deterministic invalid OWNERS to return nil error (avoiding sweep failure), got %v", err)
+		}
+		if resBad.Approved || !resBad.ValidationFailed {
+			t.Fatalf("expected invalid OWNERS to block approval with ValidationFailed=true, got %+v", resBad)
+		}
+		if len(fcBad.updated) != 1 || fcBad.updated[0].Status != "completed" || fcBad.updated[0].Conclusion != "failure" || fcBad.updated[0].Output.Title != "Invalid OWNERS file" {
+			t.Fatalf("expected invalid OWNERS check run to finish completed/failure, got %+v", fcBad.updated)
 		}
 	})
 
@@ -2058,6 +2078,99 @@ func TestV015ReliabilityFixes(t *testing.T) {
 		}
 		if fc.openBySHACalls != 0 {
 			t.Fatalf("expected 0 ListOpenPullRequestsByHeadSHA calls, got %d", fc.openBySHACalls)
+		}
+	})
+
+	t.Run("unapproved PR with many OWNERS files avoids rate-limit exhaustion and sweep stays green on invalid OWNERS", func(t *testing.T) {
+		fc := baseFixture()
+		// PR #1: unapproved PR touching 10 OWNERS files -> validation deferred (0 ListTreeNonRecursive calls).
+		files10 := make([]gh.PullRequestFile, 10)
+		for i := range files10 {
+			files10[i] = gh.PullRequestFile{Filename: fmt.Sprintf("pkg/net/d%d/OWNERS", i)}
+		}
+		fc.prs[1] = &gh.PullRequest{Number: 1, State: "open", User: gh.User{ID: 10}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "head10"}, Commits: 1, ChangedFiles: len(files10)}
+		fc.files[1] = files10
+		res10, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 1, DryRun: true})
+		if err != nil || res10.Approved || res10.ValidationFailed {
+			t.Fatalf("expected unapproved 10-OWNERS PR to stay pending, res=%+v err=%v", res10, err)
+		}
+		if fc.listTreeNonRecCalls != 0 {
+			t.Fatalf("expected 0 ListTreeNonRecursive calls for unapproved 10-OWNERS PR, got %d", fc.listTreeNonRecCalls)
+		}
+
+		// PR #2: unapproved PR exceeding 200 OWNERS cap -> fails closed with 0 API calls and sweep stays green.
+		files250 := make([]gh.PullRequestFile, 250)
+		for i := range files250 {
+			files250[i] = gh.PullRequestFile{Filename: fmt.Sprintf("pkg/net/x%d/OWNERS", i)}
+		}
+		fc.prs[2] = &gh.PullRequest{Number: 2, State: "open", User: gh.User{ID: 10}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "head250"}, Commits: 1, ChangedFiles: len(files250)}
+		fc.files[2] = files250
+		fc.openPRs = []gh.OpenPullRequestSummary{
+			{Number: 2, HeadRefOID: "head250", BaseRefName: "main", UpdatedAt: time.Now()},
+		}
+		sweepRes, err := RunSweep(context.Background(), fc, Options{Owner: "o", Repo: "r", ManagedBases: []string{"main"}, OwnersAppID: 777, DryRun: true}, 0)
+		if err != nil {
+			t.Fatalf("expected RunSweep to succeed when PR fails deterministic OWNERS validation, got %v", err)
+		}
+		if len(sweepRes) != 1 || sweepRes[0].Approved || !sweepRes[0].ValidationFailed {
+			t.Fatalf("expected ValidationFailed on 250-OWNERS PR, got %+v", sweepRes)
+		}
+		if fc.listTreeNonRecCalls != 0 {
+			t.Fatalf("expected 0 ListTreeNonRecursive calls for >200 OWNERS cap violation, got %d", fc.listTreeNonRecCalls)
+		}
+	})
+
+	t.Run("runMergeGroup skips if ref is evicted during GraphQL lag retry and polls branch head on ancestor merge", func(t *testing.T) {
+		// Evicted during lag retry: skips without markInProgress/publish.
+		fcEvict := baseFixture()
+		fcEvict.matchingRefsSeq = [][]gh.GitRef{
+			{mkGitRef("refs/heads/gh-readonly-queue/main/pr-1-mg1", "mg1")},
+			nil, // evicted by the time lag retries finish
+		}
+		resEvict, err := Run(context.Background(), fcEvict, Options{
+			Owner: "o", Repo: "r", BaseRef: "main", MergeGroupHead: "mg1",
+			sleepFn: func(context.Context, time.Duration) error { return nil },
+		})
+		if err != nil || !resEvict.SkippedNoPR || len(fcEvict.created) != 0 {
+			t.Fatalf("expected evicted merge group to skip without publishing check run, res=%+v created=%+v err=%v", resEvict, fcEvict.created, err)
+		}
+
+		// Ancestor merged: GetBranchHeadSHA lags 1 poll before advancing, then retry succeeds.
+		fcAdv := baseFixture()
+		fcAdv.branchSHASeq = map[string][]string{
+			"main": {"livebase111", "livebase111", "livebase222", "livebase222", "livebase222"},
+		}
+		fcAdv.owners["livebase222"] = fcAdv.owners["livebase111"]
+		fcAdv.prs[2] = &gh.PullRequest{
+			Number: 2, State: "open", User: gh.User{ID: 10},
+			Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "pr2"},
+			Commits: 1, ChangedFiles: 1,
+		}
+		fcAdv.files[2] = []gh.PullRequestFile{{Filename: "pkg/net/dial.go"}}
+		fcAdv.reviews[2] = []gh.Review{{ID: 2, User: gh.User{ID: 20, Login: "netowner"}, State: "APPROVED", CommitID: "pr2"}}
+		fcAdv.mqEntries = []gh.MergeQueueEntry{{HeadCommitOID: "mg2", PRNumber: 2, PRHeadRefOID: "pr2"}}
+		fcAdv.cmpByBase = map[string]*gh.Comparison{
+			"livebase111": {
+				Status: "ahead", TotalCommits: 2,
+				Commits: []gh.Commit{
+					{SHA: "mg1-merged", Parents: []gh.CommitRef{{SHA: "livebase111"}}},
+					{SHA: "mg2", Parents: []gh.CommitRef{{SHA: "mg1-merged"}}},
+				},
+			},
+			"livebase222": {
+				Status: "ahead", TotalCommits: 1,
+				Commits: []gh.Commit{
+					{SHA: "mg2", Parents: []gh.CommitRef{{SHA: "livebase222"}}},
+				},
+			},
+		}
+		fcAdv.commitFiles = map[string][]gh.PullRequestFile{"mg2": {{Filename: "pkg/net/dial.go"}}}
+		resAdv, err := Run(context.Background(), fcAdv, Options{
+			Owner: "o", Repo: "r", BaseRef: "main", MergeGroupHead: "mg2", DryRun: true,
+			sleepFn: func(context.Context, time.Duration) error { return nil },
+		})
+		if err != nil || !resAdv.Approved {
+			t.Fatalf("expected lagged branch-head advance after ancestor merge to recover on retry, res=%+v err=%v", resAdv, err)
 		}
 	})
 }

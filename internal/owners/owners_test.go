@@ -17,6 +17,7 @@ package owners
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -783,13 +784,34 @@ func TestValidateChangedOwners(t *testing.T) {
 	if err := ValidateChangedOwners(context.Background(), rSym, "o", "r", "head1", []string{"pkg/OWNERS"}); err == nil {
 		t.Fatal("expected symlink subdirectory OWNERS to fail")
 	}
-	// Adding root OWNERS_ALIASES fails; deleting it passes.
+	// Adding root OWNERS_ALIASES fails with *ValidationError; deleting it passes.
 	rAlias := baseReader()
 	rAlias.dirTrees["head1"] = append(rAlias.dirTrees["head1"], gh.TreeEntry{Path: "OWNERS_ALIASES", Type: "blob", Mode: "100644", SHA: "b-a"})
-	if err := ValidateChangedOwners(context.Background(), rAlias, "o", "r", "head1", []string{"OWNERS_ALIASES"}); err == nil {
-		t.Fatal("expected adding OWNERS_ALIASES to fail")
+	err := ValidateChangedOwners(context.Background(), rAlias, "o", "r", "head1", []string{"OWNERS_ALIASES"})
+	var valErr *ValidationError
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected *ValidationError for adding OWNERS_ALIASES, got %v", err)
 	}
 	if err := ValidateChangedOwners(context.Background(), baseReader(), "o", "r", "head1", []string{"OWNERS_ALIASES"}); err != nil {
 		t.Fatalf("expected deleting OWNERS_ALIASES to pass, got %v", err)
+	}
+	// Empty sha fails as a plain error (not ValidationError).
+	if err := ValidateChangedOwners(context.Background(), baseReader(), "o", "r", "", []string{"OWNERS"}); err == nil || errors.As(err, &valErr) {
+		t.Fatalf("expected plain error for empty sha, got %v", err)
+	}
+	// Deleting x/OWNERS while replacing x with a symlink passes cleanly.
+	rSymDir := baseReader()
+	rSymDir.dirTrees["head1"] = append(rSymDir.dirTrees["head1"], gh.TreeEntry{Path: "x", Type: "blob", Mode: "120000", SHA: "b-xsym"})
+	if err := ValidateChangedOwners(context.Background(), rSymDir, "o", "r", "head1", []string{"x/OWNERS"}); err != nil {
+		t.Fatalf("expected deleting x/OWNERS when x became a symlink to pass, got %v", err)
+	}
+	// Exceeding MaxValidateChangedOwners fails with *ValidationError and zero API calls.
+	tooMany := make([]string, MaxValidateChangedOwners+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("d%d/OWNERS", i)
+	}
+	err = ValidateChangedOwners(context.Background(), &fakeRepoReader{}, "o", "r", "head1", tooMany)
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected *ValidationError when exceeding MaxValidateChangedOwners, got %v", err)
 	}
 }

@@ -16,7 +16,7 @@ options:
 ```
 
 - Only a single document is allowed per file. Duplicate keys, unknown fields (including Prow fields such as `labels`, `emeritus_approvers`, `emeritus_reviewers`, and `filters`), YAML anchors and aliases, tabs in indentation or after `-`, control/format/Unicode line-separator characters (including UTF-8 BOM), unquoted `null`/`~`, multiline flow sequences, trailing commas in flow sequences, inline `options: {no_parent_owners: true}`, and non-lowercase booleans (`True`/`yes`/`no`) are rejected.
-- A root `OWNERS_ALIASES` file fails closed (and requires root `OWNERS` approval to modify) so copied Prow alias names cannot accidentally grant approval to matching GitHub logins.
+- A root `OWNERS_ALIASES` file fails closed so copied Prow alias names cannot accidentally grant approval to matching GitHub logins.
 - Usernames must be 1 to 39 characters of ASCII letters, digits, single hyphens (no `--`), or underscores, starting and ending with a letter or digit. `@mentions`, `org/team` handles, `[bot]` accounts, and surrounding whitespace fail closed.
 - Handles are normalized to lowercase, deduplicated, and sorted.
 - Symlinks and other non-regular git entries named `OWNERS` (`mode != 100644`) are rejected.
@@ -26,9 +26,9 @@ options:
 
 - Eligible approvers for a file are the union of `approvers` from its directory walking up to root, stopping at the first `OWNERS` file with `options.no_parent_owners: true`.
 - `options.no_parent_owners: true` requires at least one entry in that file's `approvers`. With a sole approver, that user's own pull requests cannot be approved (including by root approvers on non-root-only files).
-- Root `OWNERS`, `OWNERS_ALIASES`, any path beneath a non-terminal `OWNERS/` directory segment, `.github`, and any path under `.github/` (including `.github/OWNERS`) always require a root `OWNERS` approver.
+- Root `OWNERS`, any path beneath a non-terminal `OWNERS/` directory segment, `.github`, and any path under `.github/` (including `.github/OWNERS`) always require a root `OWNERS` approver.
 - Subdirectory `OWNERS` files outside `.github/` (such as `pkg/net/OWNERS` or a newly added `pkg/net/sub/OWNERS`) follow normal directory ownership so directory approvers can approve `OWNERS` additions and edits in their subtree. Root `OWNERS` approvers always remain eligible on every `OWNERS` file even under `options.no_parent_owners: true`.
-- When a pull request or merge-group commit adds, modifies, or deletes an active `OWNERS` file or `OWNERS_ALIASES`, `owners-check` validates the changed files at the commit head (regular `100644` blob, strict `OWNERS` syntax, no `OWNERS_ALIASES`, root `OWNERS` cannot be deleted or emptied) before approving.
+- When a pull request or merge-group commit adds, modifies, or deletes an active `OWNERS` file (capped at 200 changed active `OWNERS` files per PR/commit), `owners-check` validates the changed files at the commit head (regular `100644` blob, strict `OWNERS` syntax, no root `OWNERS_ALIASES`, root `OWNERS` cannot be deleted or emptied) before approving. Small edits (up to 5 active `OWNERS` files) and cap violations are validated immediately on unapproved PRs and reported as `completed`/`failure` (`Invalid OWNERS file`) without failing org sweeps; larger edits are validated once the PR is otherwise approved.
 - Vendored `OWNERS` files inside `vendor/<subdir>/...` at any depth (while still honoring `vendor/OWNERS` and `<dir>/vendor/OWNERS`) and anywhere under `node_modules/` are ignored by the `OWNERS` loader (including any `no_parent_owners` option in those files) and inherit enclosing directory ownership.
 - Non-canonical paths (empty, NUL byte, backslash, leading or trailing slash, or empty, `.`, or `..` segments) fail closed.
 - Pull requests with zero changed files still require a root `OWNERS` approver.

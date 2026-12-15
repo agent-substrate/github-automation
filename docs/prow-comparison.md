@@ -14,7 +14,7 @@ For full reference details, see [docs/using.md](using.md), [docs/owners.md](owne
 | `/retest` | `/retest` | Same standalone comment line. Reruns failed, timed-out, or cancelled `pull_request` workflows on the current head commit. |
 | `/ok-to-test` | `/ok-to-test` | Same standalone comment line. Approves pending first-time fork workflow runs (`action_required`). Authors cannot run it on their own PR. |
 | `/test <job>` | GitHub Actions **Re-run failed jobs** or `/retest` | Per-job slash commands are not supported. |
-| Tide auto-merge | GitHub Merge Queue (plus `/enqueue`) | `merge-bot` enqueues once `owners`, DCO, and CI pass and the PR is not a draft or held. Comment `/enqueue` to nudge a green PR back into the queue after a flake or sweep. |
+| Tide auto-merge | GitHub Merge Queue (plus `/enqueue`) | `merge-bot` attempts to enqueue once `owners` passes and the PR is not a draft or held; GitHub accepts the enqueue once DCO and required CI checks pass. Comment `/enqueue` to nudge a green PR back into the queue after a flake or sweep. |
 | `/cc`, `/assign`, `/uncc`, `/unassign` | GitHub UI (Reviewers / Assignees) | Not handled by the bot. |
 | `/kind`, `/area`, `/priority`, `/sig`, `/milestone`, `/title`, `/close`, `/reopen` | GitHub UI (Labels / Milestones / Edit) | Not handled by the bot. |
 | `/cherry-pick <branch>` | Manual cherry-pick PR | Include `cherry-pick of #N` (or `backport #N`) in the PR description so `pr-gate` exempts it from needing a `ready-for-pr` issue. |
@@ -34,7 +34,7 @@ For full reference details, see [docs/using.md](using.md), [docs/owners.md](owne
 
 - **Supported fields:** `approvers`, `reviewers`, and `options.no_parent_owners`.
 - **Not supported (rejected):** `OWNERS_ALIASES`, `filters`, `labels`, `emeritus_approvers`, `emeritus_reviewers`, GitHub teams (`org/team`), `@mentions`, and `[bot]` accounts.
-- **Subdirectory `OWNERS` delegation:** Approvers in a directory can approve adding or editing `OWNERS` files in their directory and subdirectories (with normal non-self review), same as Prow. Root `OWNERS`, `OWNERS_ALIASES`, `.github`, and everything under `.github/` always require a root `OWNERS` approver. Root approvers remain eligible on every `OWNERS` file even under `no_parent_owners: true`.
+- **Subdirectory `OWNERS` delegation:** Approvers in a directory can approve adding or editing `OWNERS` files in their directory and subdirectories (with normal non-self review), same as Prow. Root `OWNERS`, `.github`, and everything under `.github/` always require a root `OWNERS` approver. Root approvers remain eligible on every `OWNERS` file even under `no_parent_owners: true`.
 - **PR-time validation:** `owners-check` validates any added or modified `OWNERS` file in the PR head before merge, so broken syntax, unsupported Prow fields, or symlinks fail the `owners` check on the PR instead of breaking the repository.
 - **Vendored `OWNERS`:** `vendor/<subdir>/...` and `node_modules/**` `OWNERS` files are ignored automatically and inherit enclosing directory ownership (`vendor/OWNERS` still applies).
 - **`reviewers` role:** Does not grant merge approval. Grants `/retest`, `/ok-to-test`, `/enqueue`, and the `release-*` cherry-pick exemption in `pr-gate`.

@@ -28,7 +28,7 @@ In scope:
 
 Priority vulnerability classes:
 
-- Merging code into a protected merge-queue branch without valid `OWNERS` approval, including root-escalation bypasses on root `OWNERS`, `OWNERS_ALIASES`, or `.github/**` paths, invalid `OWNERS` file bypasses, self-approval bypasses, `merge_group` verification bypasses, or stale/retargeted review reuse.
+- Merging code into a protected merge-queue branch without valid `OWNERS` approval, including root-escalation bypasses on root `OWNERS` or `.github/**` paths, invalid `OWNERS` file bypasses, self-approval bypasses, `merge_group` verification bypasses, or stale/retargeted review reuse.
 - Extracting GitHub App private keys or misusing installation tokens (`owners-bot`, `merge-bot`, and once provisioned, `admin-bot` / `admin-plan-bot`).
 - Running untrusted fork workflow code with elevated credentials or bypassing `/ok-to-test` approval checks.
 - Crossing repository, organization, or private-repository isolation boundaries from `automation-runner`.

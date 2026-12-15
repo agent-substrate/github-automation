@@ -81,23 +81,24 @@ type Client interface {
 
 // Options configures an owners-check run
 type Options struct {
-	Owner                 string
-	Repo                  string
-	CheckName             string
-	DetailsURL            string
-	OwnersAppID           int64 // optional GitHub App ID filter used during sweep dedup/freshness checks
-	HoldLabel             string
-	PRNumber              int
-	HeadSHA               string
-	BaseRef               string
-	ManagedBases          []string // optional path.Match branch patterns with optional "!" exclusions; empty includes all open PRs at head SHA
-	MergeGroupHead        string
-	LocalOwnersDir        string // allowed only when DryRun is true
-	DryRun                bool
-	MinRateLimitRemaining int // optional floor for RunSweep; 0 defaults to max(1000, 20% of limit), < 0 disables
-	SweepConcurrency      int // optional worker concurrency for RunSweep; <= 0 defaults to 2
-	nowFn                 func() time.Time
-	sleepFn               func(context.Context, time.Duration) error
+	Owner                          string
+	Repo                           string
+	CheckName                      string
+	DetailsURL                     string
+	OwnersAppID                    int64 // optional GitHub App ID filter used during sweep dedup/freshness checks
+	HoldLabel                      string
+	PRNumber                       int
+	HeadSHA                        string
+	BaseRef                        string
+	ManagedBases                   []string // optional path.Match branch patterns with optional "!" exclusions; empty includes all open PRs at head SHA
+	MergeGroupHead                 string
+	LocalOwnersDir                 string // allowed only when DryRun is true
+	DryRun                         bool
+	MinRateLimitRemaining          int // optional floor for RunSweep; 0 defaults to max(1000, 20% of limit), < 0 disables
+	SweepConcurrency               int // optional worker concurrency for RunSweep; <= 0 defaults to 2
+	nowFn                          func() time.Time
+	sleepFn                        func(context.Context, time.Duration) error
+	skipUnapprovedOwnersValidation bool
 }
 
 // ValidApproval records an approving review that passed all checks
@@ -137,13 +138,14 @@ type PRDecision struct {
 
 // Result holds the outcome across one or more evaluated PRs
 type Result struct {
-	TargetSHA   string
-	Approved    bool
-	Title       string
-	Summary     string
-	Decisions   []PRDecision
-	Published   bool
-	SkippedNoPR bool
+	TargetSHA        string
+	Approved         bool
+	ValidationFailed bool
+	Title            string
+	Summary          string
+	Decisions        []PRDecision
+	Published        bool
+	SkippedNoPR      bool
 }
 
 // Run evaluates OWNERS for a PR (across all open PRs sharing its head SHA), HeadSHA, or merge_group
@@ -278,21 +280,6 @@ func runInternal(ctx context.Context, client Client, opts Options, skipUnchanged
 	}
 
 	if res.SkippedNoPR || opts.DryRun || res.TargetSHA == "" {
-		if res.SkippedNoPR && inProgressID > 0 && !opts.DryRun && res.TargetSHA != "" {
-			if pubErr := finishCheckRun(ctx, client, opts, inProgressID, gh.CheckRunRequest{
-				Name:       opts.CheckName,
-				HeadSHA:    res.TargetSHA,
-				DetailsURL: opts.DetailsURL,
-				Status:     "completed",
-				Conclusion: "neutral",
-				Output: gh.CheckRunOutput{
-					Title:   res.Title,
-					Summary: formatSummaryWithFooter(res.Title+"\n", docsGuideFooter),
-				},
-			}); pubErr != nil {
-				return nil, fmt.Errorf("failed to finalize skipped %q check run on %s: %w", opts.CheckName, res.TargetSHA, pubErr)
-			}
-		}
 		return res, nil
 	}
 
@@ -301,8 +288,10 @@ func runInternal(ctx context.Context, client Client, opts Options, skipUnchanged
 	var startedAt string
 	if res.Approved {
 		conclusion = "success"
-	} else if opts.MergeGroupHead == "" {
+	} else if opts.MergeGroupHead == "" && !res.ValidationFailed {
 		// PR-head waiting and held states stay queued so GitHub rolls them up as pending on the PR list.
+		// Invalid OWNERS files finish as completed/failure so authors see syntax errors immediately
+		// without failing RunSweep across the organization.
 		status = "queued"
 		conclusion = ""
 		if inProgressID > 0 {
@@ -1170,7 +1159,7 @@ func runByHeadSHA(ctx context.Context, client Client, opts Options, headSHA stri
 		if lastDriftErr != nil {
 			return nil, lastDriftErr
 		}
-		return &Result{TargetSHA: headSHA, SkippedNoPR: true, Title: "No open PRs match head SHA"}, nil
+		return nil, fmt.Errorf("all matched PRs on %s drifted during evaluation", headSHA)
 	}
 	return buildResult(headSHA, opts.HoldLabel, decisions, true), nil
 }
@@ -1187,6 +1176,10 @@ func runMergeGroupWithRetry(ctx context.Context, client Client, opts Options, ma
 			Title:       fmt.Sprintf("Branch %q is not OWNERS-managed", baseBranch),
 		}, nil
 	}
+	sleep := opts.sleepFn
+	if sleep == nil {
+		sleep = sleepContext
+	}
 	confirmed := false
 	for attempt := 0; attempt < 2; attempt++ {
 		res, liveBaseSHA, ancestorMerged, err := runMergeGroup(ctx, client, opts, baseBranch, &confirmed, markInProgress)
@@ -1194,8 +1187,21 @@ func runMergeGroupWithRetry(ctx context.Context, client Client, opts Options, ma
 			return res, nil
 		}
 		if attempt == 0 && ancestorMerged {
-			newBaseSHA, baseErr := client.GetBranchHeadSHA(ctx, opts.Owner, opts.Repo, baseBranch)
-			if baseErr == nil && newBaseSHA != "" && !strings.EqualFold(newBaseSHA, liveBaseSHA) {
+			// When an ancestor PR merges, refs/heads/<base> can lag 1-2s behind GraphQL queue removal.
+			advanced := false
+			for poll := 0; poll < 3; poll++ {
+				if poll > 0 {
+					if sleepErr := sleep(ctx, mergeGroupLagBaseDelay); sleepErr != nil {
+						return nil, sleepErr
+					}
+				}
+				newBaseSHA, baseErr := client.GetBranchHeadSHA(ctx, opts.Owner, opts.Repo, baseBranch)
+				if baseErr == nil && newBaseSHA != "" && !strings.EqualFold(newBaseSHA, liveBaseSHA) {
+					advanced = true
+					break
+				}
+			}
+			if advanced {
 				continue
 			}
 		}
@@ -1254,6 +1260,20 @@ func runMergeGroup(ctx context.Context, client Client, opts Options, baseBranch 
 				entries, err = client.ListMergeQueueEntries(ctx, opts.Owner, opts.Repo, baseBranch)
 				if err != nil {
 					return nil, "", false, err
+				}
+			}
+			// If the ref was evicted during the retry sleep, skip without publishing a stale failure.
+			if !hasMergeQueueEntry(entries, opts.MergeGroupHead) {
+				stillActive, err := isActiveMergeQueueHeadPrefix(ctx, client, opts.Owner, opts.Repo, MergeQueueRefPrefix+baseBranch+"/", opts.MergeGroupHead, true)
+				if err != nil {
+					return nil, "", false, err
+				}
+				if !stillActive {
+					return &Result{
+						TargetSHA:   opts.MergeGroupHead,
+						SkippedNoPR: true,
+						Title:       "Head SHA is no longer an active merge queue entry",
+					}, "", false, nil
 				}
 			}
 		}
@@ -1452,9 +1472,16 @@ func evaluatePRWithRetry(ctx context.Context, client PRClient, opts Options, pr 
 
 // EvaluatePR evaluates OWNERS coverage for one open pull request against live base_ref OWNERS
 func EvaluatePR(ctx context.Context, client PRClient, owner, repo string, pr *gh.PullRequest, holdLabel string) (PRDecision, error) {
-	dec, _, _, err := evaluatePRWithRetry(ctx, client, Options{Owner: owner, Repo: repo, HoldLabel: holdLabel}, pr, "")
+	dec, _, _, err := evaluatePRWithRetry(ctx, client, Options{
+		Owner:                          owner,
+		Repo:                           repo,
+		HoldLabel:                      holdLabel,
+		skipUnapprovedOwnersValidation: true,
+	}, pr, "")
 	return dec, err
 }
+
+const maxUnapprovedOwnersValidate = 5
 
 func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *gh.PullRequest, ownersSHA string) (PRDecision, map[string]struct{}, error) {
 	owner, repo, holdLabel := opts.Owner, opts.Repo, opts.HoldLabel
@@ -1484,11 +1511,6 @@ func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *
 	paths, pathSet, err := collectValidatedPaths(files)
 	if err != nil {
 		return dec, nil, fmt.Errorf("PR #%d contains invalid file path: %w", pr.Number, err)
-	}
-	if opts.LocalOwnersDir == "" {
-		if err := owners.ValidateChangedOwners(ctx, client, owner, repo, pr.Head.SHA, paths); err != nil {
-			return dec, nil, fmt.Errorf("PR #%d failed OWNERS validation at %s: %w", pr.Number, pr.Head.SHA, err)
-		}
 	}
 	dec.PathsChecked = len(paths)
 	// if a PR has zero changed files, still require a root OWNERS approval
@@ -1568,6 +1590,31 @@ func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *
 	}
 
 	dec.Approved = !dec.Held && len(dec.Uncovered) == 0
+	if opts.LocalOwnersDir == "" {
+		changedOwners, err := owners.ChangedOwnersPaths(paths)
+		if err != nil {
+			return dec, nil, fmt.Errorf("PR #%d contains invalid OWNERS path: %w", pr.Number, err)
+		}
+		if len(changedOwners) > 0 {
+			// Always validate when the PR would otherwise pass approval or exceeds the cap (zero API calls).
+			// For unapproved PRs, validate proactively only on small edits (<= maxUnapprovedOwnersValidate)
+			// so an unapproved fork PR with many OWNERS files cannot exhaust the shared installation rate limit.
+			shouldValidate := dec.Approved ||
+				len(changedOwners) > owners.MaxValidateChangedOwners ||
+				(!opts.skipUnapprovedOwnersValidation && len(changedOwners) <= maxUnapprovedOwnersValidate)
+			if shouldValidate {
+				if err := owners.ValidateChangedOwners(ctx, client, owner, repo, pr.Head.SHA, changedOwners); err != nil {
+					var valErr *owners.ValidationError
+					if errors.As(err, &valErr) {
+						dec.Approved = false
+						dec.ErrorMessage = valErr.Error()
+						return dec, pathSet, nil
+					}
+					return dec, nil, fmt.Errorf("PR #%d failed OWNERS validation at %s: %w", pr.Number, pr.Head.SHA, err)
+				}
+			}
+		}
+	}
 	return dec, pathSet, nil
 }
 
@@ -1661,33 +1708,44 @@ func evaluateReviews(reviews []gh.Review, headSHA string, prAuthorID int64, last
 
 func buildResult(targetSHA, holdLabel string, decisions []PRDecision, groupByBase bool) *Result {
 	allApproved := len(decisions) > 0
+	anyValidationFailed := false
 	var (
 		approvedByBase map[string]bool
 		heldByBase     map[string]bool
+		failedByBase   map[string]bool
 	)
 	if groupByBase {
 		approvedByBase = make(map[string]bool, len(decisions))
 		heldByBase = make(map[string]bool, len(decisions))
+		failedByBase = make(map[string]bool, len(decisions))
 	}
 	var b strings.Builder
 	for i, d := range decisions {
+		if d.ErrorMessage != "" {
+			anyValidationFailed = true
+		}
 		if groupByBase {
 			if d.Held {
 				heldByBase[d.BaseRef] = true
 			}
-			if d.Approved && !d.Held {
+			if d.ErrorMessage != "" {
+				failedByBase[d.BaseRef] = true
+			}
+			if d.Approved && !d.Held && d.ErrorMessage == "" {
 				approvedByBase[d.BaseRef] = true
 			} else if _, exists := approvedByBase[d.BaseRef]; !exists {
 				approvedByBase[d.BaseRef] = false
 			}
-		} else if !d.Approved || d.Held {
+		} else if !d.Approved || d.Held || d.ErrorMessage != "" {
 			allApproved = false
 		}
 		if i > 0 {
 			b.WriteString("\n---\n\n")
 		}
 		fmt.Fprintf(&b, "### PR #%d (%s @ `%s`, head `%s`)\n\n", d.PRNumber, formatInlineCode(d.BaseRef), shortSHA(d.BaseSHA), shortSHA(d.HeadSHA))
-		if d.Held {
+		if d.ErrorMessage != "" {
+			fmt.Fprintf(&b, "- Status: **invalid OWNERS file** (%s)\n", formatInlineCode(d.ErrorMessage))
+		} else if d.Held {
 			fmt.Fprintf(&b, "- Status: **held** (%s label present)\n", formatInlineCode(holdLabel))
 		} else if d.Approved {
 			fmt.Fprintf(&b, "- Status: **approved** (%d paths covered)\n", d.PathsChecked)
@@ -1729,7 +1787,7 @@ func buildResult(targetSHA, holdLabel string, decisions []PRDecision, groupByBas
 
 	if groupByBase {
 		for base, ok := range approvedByBase {
-			if !ok || heldByBase[base] {
+			if !ok || heldByBase[base] || failedByBase[base] {
 				allApproved = false
 				break
 			}
@@ -1739,16 +1797,19 @@ func buildResult(targetSHA, holdLabel string, decisions []PRDecision, groupByBas
 	title := "All changed paths approved by OWNERS"
 	if !allApproved {
 		title = "Waiting for OWNERS approval"
-		if len(decisions) == 1 && decisions[0].Held {
+		if anyValidationFailed {
+			title = "Invalid OWNERS file"
+		} else if len(decisions) == 1 && decisions[0].Held {
 			title = "Blocked by hold label"
 		}
 	}
 	return &Result{
-		TargetSHA: targetSHA,
-		Approved:  allApproved,
-		Title:     title,
-		Summary:   formatSummaryWithFooter(b.String(), docsGuideFooter),
-		Decisions: decisions,
+		TargetSHA:        targetSHA,
+		Approved:         allApproved,
+		ValidationFailed: anyValidationFailed,
+		Title:            title,
+		Summary:          formatSummaryWithFooter(b.String(), docsGuideFooter),
+		Decisions:        decisions,
 	}
 }
 

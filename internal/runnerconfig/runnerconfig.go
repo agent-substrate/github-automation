@@ -514,7 +514,7 @@ func Resolve(cfg *Config, selfRepo string, in DispatchInput) (ResolvedDispatch, 
 			return ResolvedDispatch{}, errors.New("reconcile requires only head_sha")
 		}
 		res.RunOwners = true
-		res.RunMergeQueue = true
+		res.RunMergeQueue = repoCfg.Enqueue
 		res.ConcurrencyKey = repoKey + "-" + in.HeadSHA
 	case "merge-queue":
 		if in.BaseRef != "" || in.MergeGroupHead != "" {
@@ -534,7 +534,7 @@ func Resolve(cfg *Config, selfRepo string, in DispatchInput) (ResolvedDispatch, 
 		default:
 			return ResolvedDispatch{}, errors.New("merge-queue requires head_sha or pr with comment_id")
 		}
-		res.RunMergeQueue = true
+		res.RunMergeQueue = repoCfg.Enqueue
 	case "merge-group":
 		if in.BaseRef == "" || in.MergeGroupHead == "" || in.HeadSHA != "" || in.PR != "" || in.CommentID != "" {
 			return ResolvedDispatch{}, errors.New("merge-group requires only base_ref and merge_group_head")
@@ -546,7 +546,7 @@ func Resolve(cfg *Config, selfRepo string, in DispatchInput) (ResolvedDispatch, 
 			return ResolvedDispatch{}, errors.New("sweep accepts no target fields")
 		}
 		res.RunOwners = true
-		res.RunMergeQueue = true
+		res.RunMergeQueue = repoCfg.Enqueue
 		res.ConcurrencyKey = repoKey + "-sweep"
 	default:
 		return ResolvedDispatch{}, errors.New("unsupported mode")

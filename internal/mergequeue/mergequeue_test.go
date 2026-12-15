@@ -416,9 +416,15 @@ func TestMergeQueueSync(t *testing.T) {
 		if err != nil || len(acts) != 1 || acts[0].Action != "not_mergeable" {
 			t.Fatalf("expected merge conflict to return not_mergeable without error, got acts=%+v err=%v", acts, err)
 		}
+
+		// Unrelated GraphQL errors mentioning "cannot be merged" / "merge state status" should not be swallowed.
+		fc.enqueueErr = errors.New("github graphql error: field merge state status unavailable")
+		if _, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 4, OwnersAppID: 777}); err == nil {
+			t.Fatal("expected unrelated GraphQL error not to be misclassified as not_mergeable")
+		}
 	})
 
-	t.Run("NoEnqueue skips enqueueing while still dequeuing ineligible queued PRs", func(t *testing.T) {
+	t.Run("NoEnqueue is observe-only and skips both enqueue and dequeue unless ForceDequeue is set", func(t *testing.T) {
 		fc := &fakeClient{}
 		seedApprovedPR(fc, 8, "PR_8", "sha8", ownersApp)
 		acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 8, OwnersAppID: 777, NoEnqueue: true})
@@ -428,8 +434,12 @@ func TestMergeQueueSync(t *testing.T) {
 		fc.mqEntries = map[string][]gh.MergeQueueEntry{"main": {{PRNumber: 8}}}
 		fc.prs[8].Labels = []gh.Label{{Name: DefaultHoldLabel}}
 		acts, err = Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 8, OwnersAppID: 777, NoEnqueue: true})
+		if err != nil || len(acts) != 1 || acts[0].Action != "noop" || len(fc.dequeued) != 0 {
+			t.Fatalf("expected NoEnqueue to skip dequeue during soak, got acts=%+v dequeued=%v err=%v", acts, fc.dequeued, err)
+		}
+		acts, err = Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 8, OwnersAppID: 777, NoEnqueue: true, ForceDequeue: true})
 		if err != nil || len(acts) != 1 || acts[0].Action != "dequeued" || len(fc.dequeued) != 1 {
-			t.Fatalf("expected NoEnqueue to still dequeue held queued PR, got acts=%+v dequeued=%v err=%v", acts, fc.dequeued, err)
+			t.Fatalf("expected explicit ForceDequeue to still dequeue when NoEnqueue=true, got acts=%+v dequeued=%v err=%v", acts, fc.dequeued, err)
 		}
 	})
 

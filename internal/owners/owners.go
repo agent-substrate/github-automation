@@ -784,21 +784,38 @@ func LoadFromSHA(ctx context.Context, r RepoReader, owner, repo, sha string, cha
 	return tree, nil
 }
 
-type dirTreeLoader struct {
-	r        RepoReader
-	owner    string
-	repo     string
-	rootSHA  string
-	dirCache map[string]map[string]gh.TreeEntry
+const (
+	// MaxValidateChangedOwners caps how many active OWNERS files a single PR or merge-group
+	// commit can modify so one PR cannot exhaust the shared installation API rate limit.
+	MaxValidateChangedOwners = 200
+)
+
+// ValidationError indicates a deterministic PR-content OWNERS validation failure
+// (invalid syntax, unsupported OWNERS_ALIASES, wrong git mode, deleted/empty root OWNERS,
+// or exceeding MaxValidateChangedOwners), as opposed to a transient API or transport error.
+type ValidationError struct {
+	Msg string
 }
 
-func newDirTreeLoader(r RepoReader, owner, repo, rootSHA string) *dirTreeLoader {
+func (e *ValidationError) Error() string { return e.Msg }
+
+type dirTreeLoader struct {
+	r                RepoReader
+	owner            string
+	repo             string
+	rootSHA          string
+	ignoreSymlinkDir bool
+	dirCache         map[string]map[string]gh.TreeEntry
+}
+
+func newDirTreeLoader(r RepoReader, owner, repo, rootSHA string, ignoreSymlinkDir bool) *dirTreeLoader {
 	return &dirTreeLoader{
-		r:        r,
-		owner:    owner,
-		repo:     repo,
-		rootSHA:  rootSHA,
-		dirCache: make(map[string]map[string]gh.TreeEntry),
+		r:                r,
+		owner:            owner,
+		repo:             repo,
+		rootSHA:          rootSHA,
+		ignoreSymlinkDir: ignoreSymlinkDir,
+		dirCache:         make(map[string]map[string]gh.TreeEntry),
 	}
 }
 
@@ -825,6 +842,10 @@ func (l *dirTreeLoader) loadDir(ctx context.Context, dir string) (map[string]gh.
 			return nil, false, nil
 		}
 		if entry.Mode == "120000" {
+			if l.ignoreSymlinkDir {
+				l.dirCache[dir] = nil
+				return nil, false, nil
+			}
 			return nil, false, fmt.Errorf("ancestor directory %q at %s is a symlink", dir, l.rootSHA)
 		}
 		if entry.Type != "tree" {
@@ -855,7 +876,7 @@ func (l *dirTreeLoader) loadDir(ctx context.Context, dir string) (map[string]gh.
 }
 
 func resolveTruncatedOwners(ctx context.Context, r RepoReader, owner, repo, rootSHA string, candidates []string) ([]string, error) {
-	loader := newDirTreeLoader(r, owner, repo, rootSHA)
+	loader := newDirTreeLoader(r, owner, repo, rootSHA, false)
 	var found []string
 	for _, cand := range candidates {
 		dir := path.Dir(cand)
@@ -886,15 +907,15 @@ func resolveTruncatedOwners(ctx context.Context, r RepoReader, owner, repo, root
 	return found, nil
 }
 
-// ValidateChangedOwners verifies any active OWNERS or OWNERS_ALIASES paths in changedPaths at sha
-// so a PR cannot land invalid OWNERS syntax, symlinks, OWNERS_ALIASES, or delete root OWNERS.
-func ValidateChangedOwners(ctx context.Context, r RepoReader, owner, repo, sha string, changedPaths []string) error {
+// ChangedOwnersPaths returns the sorted, deduplicated active OWNERS and root OWNERS_ALIASES
+// paths present in changedPaths without making any repository API calls.
+func ChangedOwnersPaths(changedPaths []string) ([]string, error) {
 	var targets []string
 	seen := make(map[string]struct{})
 	for _, raw := range changedPaths {
 		clean, err := CleanPath(raw)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !isRootOwnersAliasesPath(clean) && !isActiveOwnersFilePath(clean) {
 			continue
@@ -905,11 +926,28 @@ func ValidateChangedOwners(ctx context.Context, r RepoReader, owner, repo, sha s
 		seen[clean] = struct{}{}
 		targets = append(targets, clean)
 	}
+	slices.Sort(targets)
+	return targets, nil
+}
+
+// ValidateChangedOwners verifies any active OWNERS or OWNERS_ALIASES paths in changedPaths at sha
+// so a PR cannot land invalid OWNERS syntax, symlinks, OWNERS_ALIASES, or delete root OWNERS.
+// Deterministic content/syntax rejections return *ValidationError; API or transport failures return a plain error.
+func ValidateChangedOwners(ctx context.Context, r RepoReader, owner, repo, sha string, changedPaths []string) error {
+	if sha == "" {
+		return fmt.Errorf("sha is required")
+	}
+	targets, err := ChangedOwnersPaths(changedPaths)
+	if err != nil {
+		return err
+	}
 	if len(targets) == 0 {
 		return nil
 	}
-	slices.Sort(targets)
-	loader := newDirTreeLoader(r, owner, repo, sha)
+	if len(targets) > MaxValidateChangedOwners {
+		return &ValidationError{Msg: fmt.Sprintf("PR touches %d active OWNERS files (exceeds %d cap)", len(targets), MaxValidateChangedOwners)}
+	}
+	loader := newDirTreeLoader(r, owner, repo, sha, true)
 	for _, target := range targets {
 		dir := path.Dir(target)
 		if dir == "." {
@@ -927,18 +965,18 @@ func ValidateChangedOwners(ctx context.Context, r RepoReader, owner, repo, sha s
 		}
 		if isRootOwnersAliasesPath(target) {
 			if present && entry.Type != "tree" {
-				return fmt.Errorf("OWNERS_ALIASES is not supported (%q at %s)", target, sha)
+				return &ValidationError{Msg: fmt.Sprintf("OWNERS_ALIASES is not supported (%q at %s)", target, sha)}
 			}
 			continue
 		}
 		if !present || entry.Type == "tree" {
 			if target == "OWNERS" {
-				return fmt.Errorf("root OWNERS file cannot be deleted (at %s)", sha)
+				return &ValidationError{Msg: fmt.Sprintf("root OWNERS file cannot be deleted (at %s)", sha)}
 			}
 			continue
 		}
 		if entry.Mode != "100644" {
-			return fmt.Errorf("OWNERS entry %q at %s has mode %q, expected 100644", target, sha, entry.Mode)
+			return &ValidationError{Msg: fmt.Sprintf("OWNERS entry %q at %s has mode %q, expected 100644", target, sha, entry.Mode)}
 		}
 		data, err := r.GetFileRaw(ctx, owner, repo, sha, target)
 		if err != nil {
@@ -946,10 +984,10 @@ func ValidateChangedOwners(ctx context.Context, r RepoReader, owner, repo, sha s
 		}
 		cfg, err := Parse(data)
 		if err != nil {
-			return fmt.Errorf("invalid %q at %s: %w", target, sha, err)
+			return &ValidationError{Msg: fmt.Sprintf("invalid %q at %s: %v", target, sha, err)}
 		}
 		if target == "OWNERS" && len(cfg.Approvers) == 0 {
-			return fmt.Errorf("root OWNERS at %s must list at least one approver", sha)
+			return &ValidationError{Msg: fmt.Sprintf("root OWNERS at %s must list at least one approver", sha)}
 		}
 	}
 	return nil
