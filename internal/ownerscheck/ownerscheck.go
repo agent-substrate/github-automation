@@ -1481,7 +1481,33 @@ func EvaluatePR(ctx context.Context, client PRClient, owner, repo string, pr *gh
 	return dec, err
 }
 
-const maxUnapprovedOwnersValidate = 5
+const (
+	maxUnapprovedOwnersValidate      = 5
+	maxUnapprovedOwnersValidateDepth = 32
+)
+
+func exceedsOwnersValidationCaps(targets []string) bool {
+	if len(targets) > owners.MaxValidateChangedOwners {
+		return true
+	}
+	for _, p := range targets {
+		if strings.Count(p, "/") > owners.MaxValidateChangedOwnersDepth {
+			return true
+		}
+	}
+	return false
+}
+
+func withinUnapprovedOwnersBudget(targets []string) bool {
+	if len(targets) > maxUnapprovedOwnersValidate {
+		return false
+	}
+	totalDepth := 0
+	for _, p := range targets {
+		totalDepth += strings.Count(p, "/") + 1
+	}
+	return totalDepth <= maxUnapprovedOwnersValidateDepth
+}
 
 func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *gh.PullRequest, ownersSHA string) (PRDecision, map[string]struct{}, error) {
 	owner, repo, holdLabel := opts.Owner, opts.Repo, opts.HoldLabel
@@ -1596,12 +1622,12 @@ func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *
 			return dec, nil, fmt.Errorf("PR #%d contains invalid OWNERS path: %w", pr.Number, err)
 		}
 		if len(changedOwners) > 0 {
-			// Always validate when the PR would otherwise pass approval or exceeds the cap (zero API calls).
-			// For unapproved PRs, validate proactively only on small edits (<= maxUnapprovedOwnersValidate)
-			// so an unapproved fork PR with many OWNERS files cannot exhaust the shared installation rate limit.
+			// Always validate when the PR would otherwise pass approval or violates static caps (zero API calls).
+			// For unapproved PRs, validate proactively only within small file-count and total-depth budgets
+			// so an unapproved fork PR cannot exhaust the shared installation rate limit.
 			shouldValidate := dec.Approved ||
-				len(changedOwners) > owners.MaxValidateChangedOwners ||
-				(!opts.skipUnapprovedOwnersValidation && len(changedOwners) <= maxUnapprovedOwnersValidate)
+				exceedsOwnersValidationCaps(changedOwners) ||
+				(!opts.skipUnapprovedOwnersValidation && withinUnapprovedOwnersBudget(changedOwners))
 			if shouldValidate {
 				if err := owners.ValidateChangedOwners(ctx, client, owner, repo, pr.Head.SHA, changedOwners); err != nil {
 					var valErr *owners.ValidationError

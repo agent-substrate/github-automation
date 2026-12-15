@@ -788,11 +788,16 @@ const (
 	// MaxValidateChangedOwners caps how many active OWNERS files a single PR or merge-group
 	// commit can modify so one PR cannot exhaust the shared installation API rate limit.
 	MaxValidateChangedOwners = 200
+	// MaxValidateChangedOwnersDepth caps the maximum directory depth (slash count) of any
+	// changed active OWNERS path validated at PR head or merge-group commit.
+	MaxValidateChangedOwnersDepth = 32
+	// maxValidateChangedOwnersDirLookups caps distinct directory tree lookups per validation call.
+	maxValidateChangedOwnersDirLookups = 500
 )
 
 // ValidationError indicates a deterministic PR-content OWNERS validation failure
 // (invalid syntax, unsupported OWNERS_ALIASES, wrong git mode, deleted/empty root OWNERS,
-// or exceeding MaxValidateChangedOwners), as opposed to a transient API or transport error.
+// or exceeding MaxValidateChangedOwners/depth limits), as opposed to a transient API or transport error.
 type ValidationError struct {
 	Msg string
 }
@@ -805,16 +810,19 @@ type dirTreeLoader struct {
 	repo             string
 	rootSHA          string
 	ignoreSymlinkDir bool
+	maxLookups       int
+	lookups          int
 	dirCache         map[string]map[string]gh.TreeEntry
 }
 
-func newDirTreeLoader(r RepoReader, owner, repo, rootSHA string, ignoreSymlinkDir bool) *dirTreeLoader {
+func newDirTreeLoader(r RepoReader, owner, repo, rootSHA string, ignoreSymlinkDir bool, maxLookups int) *dirTreeLoader {
 	return &dirTreeLoader{
 		r:                r,
 		owner:            owner,
 		repo:             repo,
 		rootSHA:          rootSHA,
 		ignoreSymlinkDir: ignoreSymlinkDir,
+		maxLookups:       maxLookups,
 		dirCache:         make(map[string]map[string]gh.TreeEntry),
 	}
 }
@@ -857,6 +865,10 @@ func (l *dirTreeLoader) loadDir(ctx context.Context, dir string) (map[string]gh.
 		}
 		treeSHA = entry.SHA
 	}
+	if l.maxLookups > 0 && l.lookups >= l.maxLookups {
+		return nil, false, &ValidationError{Msg: fmt.Sprintf("changed OWNERS directory lookups exceed %d cap", l.maxLookups)}
+	}
+	l.lookups++
 	entries, truncated, err := l.r.ListTreeNonRecursive(ctx, l.owner, l.repo, treeSHA)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to list git tree for %q at %s: %w", dir, l.rootSHA, err)
@@ -876,7 +888,7 @@ func (l *dirTreeLoader) loadDir(ctx context.Context, dir string) (map[string]gh.
 }
 
 func resolveTruncatedOwners(ctx context.Context, r RepoReader, owner, repo, rootSHA string, candidates []string) ([]string, error) {
-	loader := newDirTreeLoader(r, owner, repo, rootSHA, false)
+	loader := newDirTreeLoader(r, owner, repo, rootSHA, false, 0)
 	var found []string
 	for _, cand := range candidates {
 		dir := path.Dir(cand)
@@ -947,7 +959,12 @@ func ValidateChangedOwners(ctx context.Context, r RepoReader, owner, repo, sha s
 	if len(targets) > MaxValidateChangedOwners {
 		return &ValidationError{Msg: fmt.Sprintf("PR touches %d active OWNERS files (exceeds %d cap)", len(targets), MaxValidateChangedOwners)}
 	}
-	loader := newDirTreeLoader(r, owner, repo, sha, true)
+	for _, target := range targets {
+		if strings.Count(target, "/") > MaxValidateChangedOwnersDepth {
+			return &ValidationError{Msg: fmt.Sprintf("OWNERS path %q exceeds maximum directory depth (%d)", target, MaxValidateChangedOwnersDepth)}
+		}
+	}
+	loader := newDirTreeLoader(r, owner, repo, sha, true, maxValidateChangedOwnersDirLookups)
 	for _, target := range targets {
 		dir := path.Dir(target)
 		if dir == "." {

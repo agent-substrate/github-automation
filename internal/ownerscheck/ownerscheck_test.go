@@ -2118,6 +2118,21 @@ func TestV015ReliabilityFixes(t *testing.T) {
 		if fc.listTreeNonRecCalls != 0 {
 			t.Fatalf("expected 0 ListTreeNonRecursive calls for >200 OWNERS cap violation, got %d", fc.listTreeNonRecCalls)
 		}
+
+		// PR #3: unapproved PR with 5 nested OWNERS paths (depth 20 each, total segments 105 > 32) defers with 0 API calls.
+		deep5 := make([]gh.PullRequestFile, 5)
+		for i := range deep5 {
+			deep5[i] = gh.PullRequestFile{Filename: fmt.Sprintf("pkg/net/d%d/%sOWNERS", i, strings.Repeat("a/", 18))}
+		}
+		fc.prs[3] = &gh.PullRequest{Number: 3, State: "open", User: gh.User{ID: 10}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "headdeep5"}, Commits: 1, ChangedFiles: len(deep5)}
+		fc.files[3] = deep5
+		resDeep, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 3, DryRun: true})
+		if err != nil || resDeep.Approved || resDeep.ValidationFailed {
+			t.Fatalf("expected unapproved 5-deep-OWNERS PR to defer validation, res=%+v err=%v", resDeep, err)
+		}
+		if fc.listTreeNonRecCalls != 0 {
+			t.Fatalf("expected 0 ListTreeNonRecursive calls for deep unapproved OWNERS PR, got %d", fc.listTreeNonRecCalls)
+		}
 	})
 
 	t.Run("runMergeGroup skips if ref is evicted during GraphQL lag retry and polls branch head on ancestor merge", func(t *testing.T) {

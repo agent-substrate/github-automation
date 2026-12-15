@@ -814,4 +814,14 @@ func TestValidateChangedOwners(t *testing.T) {
 	if !errors.As(err, &valErr) {
 		t.Fatalf("expected *ValidationError when exceeding MaxValidateChangedOwners, got %v", err)
 	}
+	// Exceeding MaxValidateChangedOwnersDepth fails with *ValidationError and zero API calls.
+	deepPath := ""
+	for i := 0; i <= MaxValidateChangedOwnersDepth; i++ {
+		deepPath += "a/"
+	}
+	deepPath += "OWNERS"
+	err = ValidateChangedOwners(context.Background(), &fakeRepoReader{}, "o", "r", "head1", []string{deepPath})
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected *ValidationError when exceeding MaxValidateChangedOwnersDepth, got %v", err)
+	}
 }

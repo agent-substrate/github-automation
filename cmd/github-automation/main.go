@@ -458,7 +458,7 @@ func runMergeQueue(ctx context.Context, args []string, stdout, stderr io.Writer)
 	mergeMethod := fs.String("merge-method", "SQUASH", "merge method for --auto-merge (SQUASH, MERGE, REBASE)")
 	forceDequeue := fs.Bool("dequeue", false, "force dequeue regardless of check state")
 	sweepQueued := fs.Bool("sweep-queued", false, "dequeue ineligible PRs currently in managed merge queues without enqueuing")
-	enqueue := fs.Bool("enqueue", true, "allow enqueuing eligible PRs (set false to soak OWNERS checks while still dequeuing ineligible queued PRs)")
+	enqueue := fs.Bool("enqueue", true, "enable merge-queue automation (set false for observe-only soak mode, skipping enqueue and dequeue unless --dequeue is set)")
 	dryRun := fs.Bool("dry-run", false, "evaluate without calling enqueuePullRequest/dequeuePullRequest")
 	if err := fs.Parse(args); err != nil {
 		return err

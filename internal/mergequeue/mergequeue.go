@@ -94,7 +94,7 @@ type Options struct {
 	MergeMethod   string // SQUASH, MERGE, or REBASE (used with AutoMerge)
 	ForceDequeue  bool
 	SweepQueued   bool // inspect active merge-queue entries on managed branches and dequeue ineligible PRs without enqueuing
-	NoEnqueue     bool // dequeue ineligible queued PRs as normal, but skip enqueueing / enabling auto-merge (for repo soak)
+	NoEnqueue     bool // observe-only soak mode: skip both enqueueing and dequeuing unless ForceDequeue is set
 	DryRun        bool
 	Comment       *CommentContext // when set, require a valid /enqueue command from a default-branch OWNERS member
 }
