@@ -19,6 +19,10 @@ set -euo pipefail
 
 DEFAULT_REPO="agent-substrate/github-automation"
 DEFAULT_REMOTE="upstream"
+DEFAULT_RUNNER_REPOS=(
+  "agent-substrate/automation-runner"
+  "agent-substrate-plugins/automation-runner"
+)
 
 usage() {
   cat <<'EOF'
@@ -26,11 +30,15 @@ Usage:
   hack/release.sh tag <vX.Y.Z> <commit-sha> [--repo <owner/repo>] [--remote <name>]
   hack/release.sh move-v1 <commit-sha> [--repo <owner/repo>] [--remote <name>]
   hack/release.sh bump-runner <vX.Y.Z> --runner-dir <path> [--repo <owner/repo>] [--sync-verify]
+  hack/release.sh bump-runner-pr <vX.Y.Z> --runner-repo <owner/repo> [--repo <owner/repo>] [--sync-verify]
+  hack/release.sh rollout <vX.Y.Z> <commit-sha> [--repo <owner/repo>] [--remote <name>] [--runner-repo <owner/repo>...] [--sync-verify] [--skip-move-v1]
   hack/release.sh purge-runner-runs --runner-repo <owner/repo>
 
 Defaults:
   --repo         agent-substrate/github-automation
   --remote       upstream
+  --runner-repo  agent-substrate/automation-runner and agent-substrate-plugins/automation-runner
+                 (for rollout with default --repo; required explicitly for non-default --repo)
 EOF
 }
 
@@ -297,6 +305,120 @@ cmd_bump_runner() {
   printf 'review git -C %s diff, commit with -s, push a branch, and open a pull request.\n' "${runner_dir}"
 }
 
+open_runner_bump_pr() {
+  local tag="$1"
+  local repo="$2"
+  local runner_repo="$3"
+  local sync_verify="$4"
+
+  local branch tmp_dir body_file
+  branch="bump-${tag#v}"
+  branch="${branch//./-}"
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/bump-runner.XXXXXX")"
+  body_file="${tmp_dir}/pr-body.md"
+
+  if ! (
+    set -euo pipefail
+    git clone --quiet "https://github.com/${runner_repo}.git" "${tmp_dir}/repo"
+    git -C "${tmp_dir}/repo" checkout --quiet -b "${branch}"
+    if [[ "${sync_verify}" == "true" ]]; then
+      cmd_bump_runner "${tag}" --repo "${repo}" --runner-dir "${tmp_dir}/repo" --sync-verify
+    else
+      cmd_bump_runner "${tag}" --repo "${repo}" --runner-dir "${tmp_dir}/repo"
+    fi
+    if [[ -z "$(git -C "${tmp_dir}/repo" status --porcelain)" ]]; then
+      printf '%s is already at %s, skipping PR\n' "${runner_repo}" "${tag}"
+      exit 0
+    fi
+    git -C "${tmp_dir}/repo" add .github/workflows/reconcile.yaml .github/workflows/sweep.yaml
+    if [[ "${sync_verify}" == "true" ]]; then
+      git -C "${tmp_dir}/repo" add .github/workflows/verify.yaml
+    fi
+    git -C "${tmp_dir}/repo" commit -s -m "bump github-automation to ${tag}"
+    git -C "${tmp_dir}/repo" push origin "HEAD:refs/heads/${branch}"
+    cat > "${body_file}" <<EOF
+Bumps \`${repo}\` workflow pins to immutable release \`${tag}\` (\`${RELEASE_COMMIT}\`, \`sha256:${RELEASE_SHA256}\`).
+EOF
+    gh pr create \
+      --repo "${runner_repo}" \
+      --base main \
+      --head "${branch}" \
+      --title "Bump github-automation to ${tag}" \
+      --body-file "${body_file}"
+  ); then
+    rm -rf "${tmp_dir}"
+    die "failed to open bump PR on ${runner_repo} for ${tag}"
+  fi
+  rm -rf "${tmp_dir}"
+}
+
+cmd_bump_runner_pr() {
+  local tag="${1:-}"
+  [[ -n "${tag}" ]] || { usage >&2; exit 1; }
+  shift
+  local repo="${DEFAULT_REPO}"
+  local runner_repo=""
+  local sync_verify="false"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --repo) require_arg "$1" $#; repo="$2"; shift 2 ;;
+      --runner-repo) require_arg "$1" $#; runner_repo="$2"; shift 2 ;;
+      --sync-verify) sync_verify="true"; shift ;;
+      *) die "unknown flag: $1" ;;
+    esac
+  done
+  validate_tag "${tag}"
+  validate_repo "${repo}"
+  [[ -n "${runner_repo}" ]] || die "--runner-repo is required"
+  validate_repo "${runner_repo}"
+  fetch_verified_release "${repo}" "${tag}"
+  open_runner_bump_pr "${tag}" "${repo}" "${runner_repo}" "${sync_verify}"
+}
+
+cmd_rollout() {
+  local tag="${1:-}"
+  local sha="${2:-}"
+  [[ -n "${tag}" && -n "${sha}" ]] || { usage >&2; exit 1; }
+  shift 2
+  local repo="${DEFAULT_REPO}"
+  local remote="${DEFAULT_REMOTE}"
+  local sync_verify="false"
+  local skip_move_v1="false"
+  local runner_repos=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --repo) require_arg "$1" $#; repo="$2"; shift 2 ;;
+      --remote) require_arg "$1" $#; remote="$2"; shift 2 ;;
+      --runner-repo) require_arg "$1" $#; runner_repos+=("$2"); shift 2 ;;
+      --sync-verify) sync_verify="true"; shift ;;
+      --skip-move-v1) skip_move_v1="true"; shift ;;
+      *) die "unknown flag: $1" ;;
+    esac
+  done
+  validate_tag "${tag}"
+  validate_sha "${sha}"
+  validate_repo "${repo}"
+  if [[ "${#runner_repos[@]}" -eq 0 ]]; then
+    if [[ "${repo}" == "${DEFAULT_REPO}" ]]; then
+      runner_repos=("${DEFAULT_RUNNER_REPOS[@]}")
+    else
+      die "--runner-repo is required when --repo differs from ${DEFAULT_REPO}"
+    fi
+  fi
+  local r
+  for r in "${runner_repos[@]}"; do
+    validate_repo "${r}"
+  done
+
+  cmd_tag "${tag}" "${sha}" --repo "${repo}" --remote "${remote}"
+  if [[ "${skip_move_v1}" != "true" ]]; then
+    cmd_move_v1 "${sha}" --repo "${repo}" --remote "${remote}"
+  fi
+  for r in "${runner_repos[@]}"; do
+    open_runner_bump_pr "${tag}" "${repo}" "${r}" "${sync_verify}"
+  done
+}
+
 cmd_purge_runner_runs() {
   local runner_repo=""
   while [[ $# -gt 0 ]]; do
@@ -327,6 +449,8 @@ main() {
     tag) shift; cmd_tag "$@" ;;
     move-v1) shift; cmd_move_v1 "$@" ;;
     bump-runner) shift; cmd_bump_runner "$@" ;;
+    bump-runner-pr) shift; cmd_bump_runner_pr "$@" ;;
+    rollout) shift; cmd_rollout "$@" ;;
     purge-runner-runs) shift; cmd_purge_runner_runs "$@" ;;
     -h|--help|help) usage ;;
     *) usage >&2; exit 1 ;;

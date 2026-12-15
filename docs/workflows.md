@@ -22,7 +22,13 @@ Reusable workflows live under `.github/workflows/`. Caller templates live under 
 
 ## Releasing And Upgrading
 
-`hack/release.sh` wraps the four steps below (defaulting to `--repo agent-substrate/github-automation` and `--remote upstream`; `purge-runner-runs` requires `--runner-repo`).
+`hack/release.sh` wraps the steps below (defaulting to `--repo agent-substrate/github-automation` and `--remote upstream`; `purge-runner-runs` and `bump-runner-pr` require `--runner-repo`). For a standard patch release (including routine Go version bumps), run the single-command shortcut after merging to `main`:
+
+```bash
+hack/release.sh rollout v0.1.0 <commit-sha> [--sync-verify]
+```
+
+`rollout` runs `tag`, `move-v1` (unless `--skip-move-v1`), and opens signed-off bump pull requests on `agent-substrate/automation-runner` and `agent-substrate-plugins/automation-runner` (or any explicit `--runner-repo` targets). The individual steps are:
 
 1. **Tag a release in `github-automation`.** After the pull request merges to `main`, push an annotated `vX.Y.Z` tag pointing to a commit on remote `main` (requires admin bypass on `protect-release-tags`), wait for `release.yaml`, confirm the release is immutable (`isImmutable: true`), and verify `github-automation-linux-amd64.sha256` against the GitHub Release asset digest:
 
