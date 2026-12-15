@@ -15,11 +15,12 @@ Creating a repository from `repo-template` copies `.github/workflows/*` and `OWN
        --repo <repo> \
        --dry-run=false
      ```
-     This configures squash-only merge, branch auto-delete, private vulnerability reporting, the scoped `allow-automation-pull-request-target` Actions policy, and baseline `protect-main` / `require-owners` rulesets (skipping repositories in `custom_rulesets_repos`), then validates `OWNERS` and caller workflows for the org.
+     This configures required squash merge support (and clean squash-only + branch auto-delete defaults for newly templated repositories), private vulnerability reporting, the scoped `allow-automation-pull-request-target` Actions policy, and baseline `protect-main` / `require-owners` / `protect-tags` rulesets (skipping repositories in `custom_rulesets_repos`), then validates `OWNERS` and caller workflows for the org.
 2. **Add `OWNERS` and caller workflows on `main` (and any active `release-*` branches).**
    - Add a valid root `OWNERS` file listing at least one `approver` (see [docs/owners.md](owners.md)).
    - Copy `automation-nudge.yaml`, `automation-sweep-nudge.yaml`, `owners-review-trigger.yaml`, and `retest.yaml` (plus `pr-gate.yaml` if the repository wants the `ready-for-pr` issue gate) from `examples/caller-workflows/`.
    - Update the bot actor names (`substrate-owners-bot[bot]` / `substrate-merge-bot[bot]`, or `substrate-plugins-owners-bot[bot]` / `substrate-plugins-merge-bot[bot]` in `agent-substrate-plugins`) and `ci_workflows` to match the repository.
+   - If the repository enables `sha_pinning_required: true`, pin reusable workflow `uses:` (and `with.automation_ref`) to the release commit SHA (`@<40-char-sha> # vX.Y.Z`) instead of `@v1`.
    - If the repository has managed `release-*` branches, widen `push.branches` in `automation-nudge.yaml` to match its managed branch patterns, and cherry-pick `automation-nudge.yaml` and `owners-review-trigger.yaml` to all active `release-*` branches.
    - When updating an existing repository from an older `owners-review-trigger.yaml` (`if: false`), roll out the updated `owners-review-trigger.yaml` to `main` and all active `release-*` branches before enabling the `owners-review-trigger` `conclusion` filter in `automation-nudge.yaml`.
    - Validate all non-vendored `OWNERS` files locally before enabling enforcement:
@@ -27,11 +28,11 @@ Creating a repository from `repo-template` copies `.github/workflows/*` and `OWN
      go run ./cmd/github-automation owners-check --repo <org>/<repo> --sweep --since=0s --dry-run=true
      ```
 3. **Verify repository settings, Actions policy, and rulesets (if configuring manually).**
-   - Enable squash merge (and disable merge commits/rebase if enforcing `SQUASH` merge queue), enable auto-delete head branches, enable private vulnerability reporting, and enable GitHub's `SQUASH` merge queue on `main`.
+   - Ensure `allow_squash_merge` is enabled (required by `SQUASH` merge queues), enable private vulnerability reporting, and enable GitHub's `SQUASH` merge queue on `main`.
    - Add a repository Actions policy (`POST /repos/{owner}/{repo}/actions/policies`) allowing `pull_request_target`, `merge_group`, `workflow_run`, `issue_comment`, and `push` scoped strictly to `.github/workflows/automation-nudge.yaml` (plus `.github/workflows/pr-gate.yaml` only if used). `automation-sweep-nudge.yaml` uses only `schedule` and does not need `pull_request_target`.
-   - Enable `protect-main` and `require-owners` rulesets with `owners` pinned to the org's `owners-bot` numeric `integration_id` (and `DCO` pinned to `dco-2`'s `integration_id`). For repositories with `release-*` branches, add a config entry in [`agent-substrate/github-admin`](https://github.com/agent-substrate/github-admin) so per-branch `merge-queue-release-X.Y` and `require-owners` rulesets stay reconciled.
+   - Enable `protect-main`, `require-owners` (with `owners` pinned to the org's `owners-bot` numeric `integration_id`), and `protect-tags` (tag immutability on `refs/tags/v*`), plus org-level `enforce-DCO` pinned to `dco-2`'s `integration_id`. For `custom_rulesets_repos` with `release-*` branches (such as `substrate`), apply per-branch `merge-queue-release-X.Y` rulesets from [`agent-substrate/github-admin`](https://github.com/agent-substrate/github-admin) before enrolling `release-*` branches (or enroll `main`-only first). Keep native `required_approving_review_count: 1` during initial soak and drop it to `0` only after `require-owners` is enforced (and raise it back to `1` before disabling `require-owners` on rollback).
 4. **Enroll the repository in `repos.json` in `<org>/automation-runner`.**
-   - Add the bare repository name under `enrolled` (use `{}` to inherit `default`, or override only the fields that differ, such as `branches`, `default_branch`, `auto_merge`, or `merge_method`).
+   - Add the bare repository name under `enrolled` (use `{}` to inherit `default`, or override only the fields that differ, such as `branches`, `default_branch`, `auto_merge`, `merge_method`, or `"enqueue": false` to soak `owners` checks on an active repository without auto-enqueuing PRs).
    - Open a PR on `<org>/automation-runner`, wait for `verify` (`runner-config validate`) to pass, and merge.
 5. **Grant doorbell secret visibility and verify zero org drift.**
    - Run `github-admin audit --fix --dry-run=false` (recommended, syncs `AUTOMATION_NUDGE_*` org secrets from `repos.json` and verifies every enrolled repository's settings, policies, rulesets, `OWNERS`, and workflows):

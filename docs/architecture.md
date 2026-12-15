@@ -8,7 +8,7 @@ We split PR automation and repository administration across three roles so no si
 
 - [`agent-substrate/github-automation`](https://github.com/agent-substrate/github-automation) holds the Go CLI (`cmd/github-automation`), reusable workflows (`.github/workflows/`), caller templates (`examples/caller-workflows/`), and immutable `vX.Y.Z` release binaries (`github-automation-linux-amd64` plus `.sha256`). It also maintains a floating `v1` tag used by target-repository callers.
 - Per-organization central runner repositories ([`agent-substrate/automation-runner`](https://github.com/agent-substrate/automation-runner) and [`agent-substrate-plugins/automation-runner`](https://github.com/agent-substrate-plugins/automation-runner)) are org-admin-only repositories that hold `repos.json` and the `owners-bot` and `merge-bot` private keys in `main`-only GitHub Environments. They call `runner-reconcile.yaml` and `runner-sweep.yaml` pinned to a 40-character `github-automation` commit SHA and binary SHA-256 digest.
-- [`agent-substrate/github-admin`](https://github.com/agent-substrate/github-admin) is kept separate from PR automation so PR tooling never holds `administration: write`. It runs scheduled read-only plans with a read-only App (`admin-plan-bot`) and manual `main`-only applies with `admin-bot` (`administration: write`, `contents: read`) inside its `production-rulesets` environment.
+- [`agent-substrate/github-admin`](https://github.com/agent-substrate/github-admin) is kept separate from PR automation so PR tooling never holds `administration: write`. Today org admins run `github-admin` interactively with `gh auth token`; its CI workflow is designed for scheduled read-only plans with `admin-plan-bot` and manual `main`-only applies with `admin-bot` (`administration: write`, `contents: read`) inside its `production-rulesets` environment once those Apps are provisioned.
 - Managed public target repositories run local `pr-gate.yaml` (optional) and `retest.yaml` with `GITHUB_TOKEN`, plus `automation-nudge.yaml` and `owners-review-trigger.yaml` to trigger `automation-runner`.
 
 ## Credentials And Privilege Separation
@@ -18,8 +18,8 @@ Each GitHub organization runs its own dedicated GitHub Apps. App private keys ar
 - `nudge-bot` (doorbell App): holds only `actions: write` (plus mandatory `metadata: read`), webhooks disabled, installed solely on that org's `automation-runner` repository. Stored in org secrets `AUTOMATION_NUDGE_CLIENT_ID` and `AUTOMATION_NUDGE_PRIVATE_KEY` with `selected` visibility limited to active public repositories enrolled in `repos.json` (never `automation-runner`, `github-admin`, `github-automation`, unenrolled repos, or private repos).
 - `owners-bot`: stored only in `automation-runner`'s `main`-only `owners-bot` environment. Mints single-repository installation tokens scoped to `checks: write`, `contents: read`, `pull_requests: read`, and `merge_queues: read` (plus a read-only `metadata: read` token for listing installation repositories during sweeps).
 - `merge-bot`: stored only in `automation-runner`'s `main`-only `merge-bot` environment. Mints single-repository installation tokens scoped to `contents: write`, `merge_queues: write`, `pull_requests: write`, `issues: write`, and `checks: read`. GitHub requires `contents: write` for `enqueuePullRequest`. `merge-bot` intentionally omits `workflows: write`, so fork PRs modifying `.github/workflows/*` require a maintainer with Write access to enqueue manually.
-- Local target-repository `GITHUB_TOKEN`: used by `pr-gate.yaml` (`contents: read`, `pull-requests: write`, `issues: read`, `actions: write`) and `retest.yaml` (`contents: read`, `pull-requests: read`, `actions: write`). No org or App secrets are exposed to `pr-gate` or `retest`.
-- `admin-plan-bot` and `admin-bot`: isolated in `agent-substrate/github-admin` (`administration: read` for scheduled plans; `administration: write` in `production-rulesets` for manual `main`-only applies).
+- Local target-repository `GITHUB_TOKEN`: used by `pr-gate.yaml` (`contents: read`, `pull-requests: write`, `issues: write`, `actions: write`) and `retest.yaml` (`contents: read`, `pull-requests: read`, `actions: write`). No org or App secrets are exposed to `pr-gate` or `retest`.
+- `admin-plan-bot` and `admin-bot` (planned for `agent-substrate/github-admin` CI, not yet provisioned): isolated in `agent-substrate/github-admin` (`administration: read` for scheduled plans; `administration: write` in `production-rulesets` for manual `main`-only applies).
 
 ## Control Flow And Trust Boundaries
 
@@ -51,13 +51,13 @@ Target repositories never hold `owners-bot` or `merge-bot` credentials. When an 
 
 - Unauthenticated external users and first-time fork PR contributors: can open PRs, push commits to forks, submit reviews, and post comments on public repositories.
 - Collaborators with Write or Maintain access on an enrolled target repository: can push unprotected branches in that repository, run workflows on those branches, dismiss reviews, add or remove labels, and read org secrets exposed to that repository (`AUTOMATION_NUDGE_*`).
-- Subdirectory `OWNERS` approvers: trusted to approve code under their directory, but not to modify `OWNERS` files, `.github/**`, or directories outside their scope.
+- Subdirectory `OWNERS` approvers: trusted to approve code and `OWNERS` changes under their directory (validated for syntax and file mode at PR head), but not to modify root `OWNERS`, `.github/**`, or directories outside their scope.
 - Organization owners and admins of `github-automation`, `github-admin`, and `automation-runner`: trusted control-plane operators. Compromise of an org owner or `main` on these three repositories is outside the automation's trust boundary and is mitigated via GitHub 2FA, branch/tag rulesets, `CODEOWNERS`, and Immutable Releases.
 
 ### Security Invariants
 
-- Unapproved code cannot merge into a protected `SQUASH` merge-queue branch carrying pinned `owners`.
-- Active `OWNERS` paths (any path containing an active `OWNERS` segment, excluding vendored `vendor/<subdir>/...` and `node_modules/`), `.github`, `.github/**`, and empty PRs always require a root `OWNERS` approver.
+- Unapproved code cannot merge into a protected `SQUASH` merge-queue branch carrying pinned `owners` (outside break-glass org/repo Admin bypass via `RepositoryRole:5`).
+- Root `OWNERS`, `OWNERS_ALIASES`, non-terminal `OWNERS/` directory segments, `.github`, `.github/**` (including `.github/OWNERS`), and empty PRs always require a root `OWNERS` approver. Subdirectory `OWNERS` files follow directory ownership (with root approvers always eligible even under `no_parent_owners: true`), and changed `OWNERS` files are validated at the PR head and merge-group commit before approval.
 - Self-approval is blocked (`review.user.id == pr.user.id`), bot reviews and comments are ignored, approvals must match `pr.head.sha` and postdate the latest `base_ref_changed` event, and `DO NOT MERGE` blocks approval and triggers dequeue.
 - Malformed `OWNERS` files (unknown fields, multi-document YAML, invalid usernames, non-`100644` modes/symlinks), non-canonical paths, PRs at or above 3000 files, PR snapshot drift, and GraphQL timeline errors fail closed.
 - Untrusted fork PR code never runs with `owners-bot`, `merge-bot`, or `nudge-bot` credentials, and `/ok-to-test` requires `OWNERS` membership, non-self approval, `pr.created_at`, force-push `beforeCommit` checks, strict post-force-push timing, matching `head_branch` and `head_repository`, and pre-approve PR state re-verification.
@@ -105,7 +105,7 @@ On public repositories, GitHub automatically disables `on: schedule` workflows a
 
 - `automation-runner/sweep.yaml` is `workflow_dispatch`-only (no `on: schedule`, `concurrency: { group: sweep-${{ inputs.since }}, cancel-in-progress: false }`), so it never becomes `disabled_inactivity` and burst dispatches collapse before minting tokens without cancelling `reconcile.yaml` runs.
 - Daily full `0s` sweeps are driven by a separate `automation-sweep-nudge.yaml` (`17 7 * * *`) workflow on enrolled repositories, kept separate from `automation-nudge.yaml` so 60-day inactivity on a dormant repo only pauses its daily cron without disabling PR, review, comment, or `merge_group` nudges. `nudge.yaml` staggers per repo and deduplicates to one `sweep (0s)` per 20 hours, so daily sweeps stay active as long as any enrolled repository receives a commit within 60 days.
-- Catch-up sweeps on PR activity are checked in `runner-reconcile.yaml`'s `resolve` job (`permissions: { actions: read }`, zero secrets) and dispatched by the isolated zero-secret `sweep-fallback` job (`permissions: { actions: write }`, while `owners-check` and `merge-queue` explicitly set `permissions: {}`) when no active or recent (<30m) `sweep.yaml` run exists (`since=45m` for 30-40m staleness, `since=0s` after >40m quiet periods).
+- Catch-up sweeps on PR activity are checked in `runner-reconcile.yaml`'s `resolve` job (`permissions: { actions: read }`, zero secrets, skipped when `mode == "sweep"`) and dispatched by the isolated zero-secret `sweep-fallback` job (`permissions: { actions: write }`, `concurrency: sweep-fallback`, while `owners-check` and `merge-queue` explicitly set `permissions: {}`) when no active or recent (<30m) `sweep.yaml` run exists (`45m` for 30-40m staleness, `4h` for 40m-3.5h, `24h` for 3.5h-22h, `0s` after 22h+).
 
 If every enrolled repository in an organization goes 60 days without a commit, daily sweeps pause until a commit arrives, while PR events on any enrolled repository continue firing `automation-nudge.yaml` and triggering catch-up sweeps via `sweep-fallback`.
 
@@ -119,3 +119,7 @@ We accept this intentionally for two reasons:
 - Checking commit authors breaks normal, productive maintainer collaboration (pushing a quick rebase, conflict resolution, lint fix, or typo fix onto a contributor's PR or a `dependabot[bot]` PR and approving it without forcing an extra review round-trip).
 
 Self-approval blocking is a guardrail against accidental unilateral merges and basic two-person accountability. Defending against a hostile repository maintainer is outside its scope.
+
+### 9. Mutable GitHub Logins In `OWNERS`
+
+`OWNERS` files store GitHub usernames (matching Kubernetes Prow), and `owners-check` matches reviews by lowercase login without requiring organization membership or a numeric user ID lockfile. If an approver renames or deletes their GitHub account and `OWNERS` is not updated, another user who registers the freed username would match that entry. Mitigate this by removing departed or renamed maintainers from `OWNERS` promptly; an optional user-ID lockfile or org-membership audit check can be added later if needed.

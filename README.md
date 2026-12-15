@@ -15,6 +15,7 @@ Admin-only repository and org settings (such as per-branch merge queue rulesets 
 ## Documentation
 
 - [docs/using.md](docs/using.md): contributor, reviewer, and approver guide for pull requests, reviews, holds, and slash commands.
+- [docs/prow-comparison.md](docs/prow-comparison.md): quick usage comparison for contributors coming from Kubernetes Prow.
 - [docs/architecture.md](docs/architecture.md): system architecture, trust boundaries, credential separation, threat model, and documented tradeoffs.
 - [docs/onboarding.md](docs/onboarding.md): repository onboarding and offboarding checklist.
 - [docs/pr-gate.md](docs/pr-gate.md): issue-linking keywords, exemptions, dry-run and closing behavior.

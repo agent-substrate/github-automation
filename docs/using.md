@@ -2,7 +2,7 @@
 
 This guide explains how pull request authors, reviewers, and approvers interact with repositories managed by `github-automation`. Repositories can link straight to this page from `CONTRIBUTING.md`.
 
-For exact parsing rules and edge cases, see [pr-gate](pr-gate.md), [owners](owners.md), [merge-queue](merge-queue.md), and [commands](commands.md).
+For exact parsing rules and edge cases, see [pr-gate](pr-gate.md), [owners](owners.md), [merge-queue](merge-queue.md), and [commands](commands.md). If you are coming from Kubernetes Prow, see [docs/prow-comparison.md](prow-comparison.md).
 
 ## Opening A Pull Request (Authors)
 
@@ -29,7 +29,7 @@ Listing someone in `reviewers` grants these commands and the `release-*` cherry-
 ## Approving, Holding, And Special Cases (Approvers)
 
 - **Approve with GitHub's native Review UI.** Submit an **Approve** review (there is no `/approve` or `/lgtm` slash command). Every changed file (both old and new paths on renames) must be covered by an eligible handle from `approvers` in the directory's `OWNERS` chain on the live target branch.
-- **Root approval paths.** Changes to any file with an active `OWNERS` path segment, `.github`, or anything under `.github/` always require a root `OWNERS` approver.
+- **Directory `OWNERS` and root-only paths.** Approvers in a directory can approve adding or editing `OWNERS` files in their directory and subdirectories (with normal non-self review, and `owners-check` validates changed `OWNERS` files before merge). Root `OWNERS`, `OWNERS_ALIASES`, `.github`, and anything under `.github/` always require a root `OWNERS` approver.
 - **No self-approval.** You cannot approve your own pull request.
 - **Withdrawing approval.** Submit **Request changes** or dismiss your own approving review to remove your approval. There is no cross-approver veto: a **Request changes** review only withdraws that reviewer's own approval. Comment-only reviews do not change approval state.
 - **Holding a pull request.** Add the `DO NOT MERGE` label (there is no `/hold` slash command). Holding blocks `owners` and removes the pull request from the merge queue. If you need to pull a change out of the queue immediately without waiting for the bot, also click GitHub's **Remove from queue** button.

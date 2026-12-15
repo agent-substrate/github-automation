@@ -26,7 +26,9 @@ options:
 
 - Eligible approvers for a file are the union of `approvers` from its directory walking up to root, stopping at the first `OWNERS` file with `options.no_parent_owners: true`.
 - `options.no_parent_owners: true` requires at least one entry in that file's `approvers`. With a sole approver, that user's own pull requests cannot be approved (including by root approvers on non-root-only files).
-- Any path with an active `OWNERS` segment at any depth, `.github`, and any path under `.github/` always require a root `OWNERS` approver.
+- Root `OWNERS`, `OWNERS_ALIASES`, any path beneath a non-terminal `OWNERS/` directory segment, `.github`, and any path under `.github/` (including `.github/OWNERS`) always require a root `OWNERS` approver.
+- Subdirectory `OWNERS` files outside `.github/` (such as `pkg/net/OWNERS` or a newly added `pkg/net/sub/OWNERS`) follow normal directory ownership so directory approvers can approve `OWNERS` additions and edits in their subtree. Root `OWNERS` approvers always remain eligible on every `OWNERS` file even under `options.no_parent_owners: true`.
+- When a pull request or merge-group commit adds, modifies, or deletes an active `OWNERS` file or `OWNERS_ALIASES`, `owners-check` validates the changed files at the commit head (regular `100644` blob, strict `OWNERS` syntax, no `OWNERS_ALIASES`, root `OWNERS` cannot be deleted or emptied) before approving.
 - Vendored `OWNERS` files inside `vendor/<subdir>/...` at any depth (while still honoring `vendor/OWNERS` and `<dir>/vendor/OWNERS`) and anywhere under `node_modules/` are ignored by the `OWNERS` loader (including any `no_parent_owners` option in those files) and inherit enclosing directory ownership.
 - Non-canonical paths (empty, NUL byte, backslash, leading or trailing slash, or empty, `.`, or `..` segments) fail closed.
 - Pull requests with zero changed files still require a root `OWNERS` approver.
@@ -52,7 +54,7 @@ options:
 - Pull-request runs start in `queued` status with title `"Evaluating OWNERS"` and patch in place. Approved runs finish as `completed`/`success`. Unapproved or held runs remain `queued` (with a refreshed `started_at`) so GitHub rolls them up as `PENDING` instead of `FAILURE` on the pull request list.
 - Evaluation errors after a target SHA is confirmed, and `merge_group` rejections on confirmed queue entries, finish as `completed`/`failure`. `merge_group` runs start in `in_progress`. Pre-confirmation lookup errors return non-zero without publishing a Check Run so an error on an unverified SHA cannot overwrite an unrelated Check Run.
 - Unqueued `merge_group_head` values (neither in `repository.mergeQueue(branch).entries` nor a direct single-segment ref under `refs/heads/gh-readonly-queue/<base>/`) and unmanaged base branches are skipped without publishing a Check Run.
-- When multiple open pull requests on managed base branches share one `head_sha`, all of them are evaluated together and approval is grouped per base branch. Each matched base branch needs at least one approved, unheld pull request and no held pull request on that SHA.
+- When multiple open pull requests on managed base branches share one `head_sha`, all of them are evaluated together and approval is grouped per base branch. Each matched base branch needs at least one approved, unheld pull request and no held pull request on that SHA. If a sibling pull request closes, moves to another head SHA, or retargets to an unmanaged branch mid-evaluation, it is dropped instead of failing the remaining open pull requests on that SHA.
 - On `synchronize`, the CLI also re-evaluates `event.before` when invoked directly with a `pull_request` event payload; `nudge.yaml` instead sends a separate `reconcile` dispatch for `event.before`.
 - Sweep mode (`--sweep`) requires `--owners-app-id > 0` unless `--dry-run` is true and rejects negative `--since`. It skips publishing while an active evaluation (`in_progress`, `pending`, `waiting`, `requested`, or `queued` titled `"Evaluating OWNERS"`) has a non-zero `started_at` less than 10 minutes old, skips when the latest check run's `started_at` or `completed_at` is newer than the sweep start (anchored before listing open pull requests because base-branch heads are cached across the sweep), skips fail-closed writes on transient API or transport errors, and skips unchanged `status`, `conclusion`, `title`, and `summary` (ignoring base-branch SHA drift in the PR section heading).
 
@@ -70,4 +72,4 @@ On `merge_group`, `owners-check` compares the live tip of the target branch agai
 
 Outside `--dry-run=true`, `--branches` is required and cannot be blank. Under `--dry-run=true`, `--branches` may be omitted (passing an explicit empty `--branches=` still fails) and `--local-owners-dir` may point to a local checkout.
 
-See [docs/workflows.md](workflows.md) for environment secret isolation, branch matching patterns, and sweep triggers.
+See [docs/workflows.md](workflows.md) for environment secret isolation, branch matching patterns, and sweep triggers, and [docs/prow-comparison.md](prow-comparison.md) for a usage comparison with Kubernetes Prow.
