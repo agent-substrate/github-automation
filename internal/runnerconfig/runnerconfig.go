@@ -55,6 +55,7 @@ type RepoConfig struct {
 	DefaultBranch string
 	AutoMerge     bool
 	MergeMethod   string
+	Enqueue       bool
 }
 
 type rawRepoConfig struct {
@@ -62,6 +63,7 @@ type rawRepoConfig struct {
 	DefaultBranch *string `json:"default_branch"`
 	AutoMerge     *bool   `json:"auto_merge"`
 	MergeMethod   *string `json:"merge_method"`
+	Enqueue       *bool   `json:"enqueue"`
 }
 
 // DispatchInput captures raw untrusted workflow_dispatch inputs sent to automation-runner.
@@ -307,6 +309,12 @@ func decodeRawRepoConfig(dec *json.Decoder) (*rawRepoConfig, error) {
 				return nil, errors.New("field \"merge_method\" must be a string")
 			}
 			raw.MergeMethod = &s
+		case "enqueue":
+			b, ok := valTok.(bool)
+			if !ok {
+				return nil, errors.New("field \"enqueue\" must be a boolean")
+			}
+			raw.Enqueue = &b
 		default:
 			return nil, fmt.Errorf("unknown field %q", field)
 		}
@@ -338,6 +346,7 @@ func validateDefaultConfig(raw *rawRepoConfig) (RepoConfig, error) {
 	return validateRepoOverride(raw, RepoConfig{
 		DefaultBranch: DefaultBranch,
 		MergeMethod:   DefaultMergeMethod,
+		Enqueue:       true,
 	})
 }
 
@@ -379,11 +388,17 @@ func validateRepoOverride(raw *rawRepoConfig, base RepoConfig) (RepoConfig, erro
 		}
 	}
 
+	enqueue := base.Enqueue
+	if raw.Enqueue != nil {
+		enqueue = *raw.Enqueue
+	}
+
 	return RepoConfig{
 		Branches:      branches,
 		DefaultBranch: defaultBranch,
 		AutoMerge:     autoMerge,
 		MergeMethod:   mergeMethod,
+		Enqueue:       enqueue,
 	}, nil
 }
 
@@ -553,6 +568,7 @@ func (r ResolvedDispatch) OutputPairs() [][2]string {
 		{"default_branch", r.Config.DefaultBranch},
 		{"auto_merge", strconv.FormatBool(r.Config.AutoMerge)},
 		{"merge_method", r.Config.MergeMethod},
+		{"enqueue", strconv.FormatBool(r.Config.Enqueue)},
 		{"run_owners", strconv.FormatBool(r.RunOwners)},
 		{"run_merge_queue", strconv.FormatBool(r.RunMergeQueue)},
 		{"concurrency_key", r.ConcurrencyKey},

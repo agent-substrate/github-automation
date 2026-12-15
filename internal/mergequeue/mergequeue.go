@@ -94,6 +94,7 @@ type Options struct {
 	MergeMethod   string // SQUASH, MERGE, or REBASE (used with AutoMerge)
 	ForceDequeue  bool
 	SweepQueued   bool // inspect active merge-queue entries on managed branches and dequeue ineligible PRs without enqueuing
+	NoEnqueue     bool // dequeue ineligible queued PRs as normal, but skip enqueueing / enabling auto-merge (for repo soak)
 	DryRun        bool
 	Comment       *CommentContext // when set, require a valid /enqueue command from a default-branch OWNERS member
 }
@@ -425,6 +426,10 @@ func Run(ctx context.Context, client Client, opts Options) ([]PRAction, error) {
 			actions = append(actions, PRAction{PRNumber: pr.Number, Action: "noop", Reason: "not in merge queue"})
 			continue
 		}
+		if opts.NoEnqueue {
+			actions = append(actions, PRAction{PRNumber: pr.Number, Action: "noop", Reason: "enqueue disabled by config"})
+			continue
+		}
 		if !opts.ForceDequeue {
 			if incompleteSiblings {
 				actions = append(actions, PRAction{PRNumber: pr.Number, Action: "noop", Reason: "skipped enqueue because fetching a sibling PR failed"})
@@ -454,6 +459,10 @@ func Run(ctx context.Context, client Client, opts Options) ([]PRAction, error) {
 						actions = append(actions, PRAction{PRNumber: pr.Number, Action: "waiting_for_ci", Reason: err.Error()})
 						continue
 					}
+					if isNotMergeableError(err) {
+						actions = append(actions, PRAction{PRNumber: pr.Number, Action: "not_mergeable", Reason: err.Error()})
+						continue
+					}
 					errs = append(errs, fmt.Errorf("failed to enable auto-merge for PR #%d at %s: %w", pr.Number, pr.Head.SHA, err))
 					continue
 				}
@@ -474,6 +483,10 @@ func Run(ctx context.Context, client Client, opts Options) ([]PRAction, error) {
 				}
 				if isWaitingForChecksError(err) {
 					actions = append(actions, PRAction{PRNumber: pr.Number, Action: "waiting_for_ci", Reason: err.Error()})
+					continue
+				}
+				if isNotMergeableError(err) {
+					actions = append(actions, PRAction{PRNumber: pr.Number, Action: "not_mergeable", Reason: err.Error()})
 					continue
 				}
 				errs = append(errs, fmt.Errorf("failed to enqueue PR #%d at %s: %w", pr.Number, pr.Head.SHA, err))
@@ -542,6 +555,28 @@ func isWorkflowPermissionError(err error) bool {
 func isWaitingForChecksError(err error) bool {
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "required status check")
+}
+
+// isNotMergeableError matches expected non-CI GitHub mergeability blockers (merge conflicts,
+// unknown mergeability, out-of-date branch) so merge-queue skips them cleanly instead of failing red.
+func isNotMergeableError(err error) bool {
+	msg := strings.ToLower(err.Error())
+	for _, sub := range []string{
+		"merge conflict",
+		"not mergeable",
+		"pull request is in unstable status",
+		"pull request is in dirty status",
+		"pull request is in unknown status",
+		"merge state status",
+		"cannot be merged",
+		"out-of-date",
+		"out of date",
+	} {
+		if strings.Contains(msg, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 func commentManualEnqueue(ctx context.Context, client Client, owner, repo string, prNumber int) error {

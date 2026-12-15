@@ -26,6 +26,8 @@ on:
         default: 45m
         options:
           - 45m
+          - 4h
+          - 24h
           - 0s
 
 permissions: {}

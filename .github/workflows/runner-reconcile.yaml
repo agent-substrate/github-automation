@@ -89,6 +89,7 @@ jobs:
       default_branch: ${{ steps.validate.outputs.default_branch }}
       auto_merge: ${{ steps.validate.outputs.auto_merge }}
       merge_method: ${{ steps.validate.outputs.merge_method }}
+      enqueue: ${{ steps.validate.outputs.enqueue }}
       run_owners: ${{ steps.validate.outputs.run_owners }}
       run_merge_queue: ${{ steps.validate.outputs.run_merge_queue }}
       concurrency_key: ${{ steps.validate.outputs.concurrency_key }}
@@ -165,6 +166,7 @@ jobs:
             "--github-output=${GITHUB_OUTPUT}"
       - name: Check whether fallback sweep is needed
         id: sweep-check
+        if: steps.validate.outputs.mode != 'sweep'
         env:
           GH_TOKEN: ${{ github.token }}
           RUNNER_REPO: ${{ github.repository }}
@@ -174,7 +176,7 @@ jobs:
           ok=0
           for attempt in 1 2 3; do
             if sweep_since="$(gh api "repos/${RUNNER_REPO}/actions/workflows/sweep.yaml/runs?per_page=100" \
-              --jq 'if any(.workflow_runs[]?; .status != "completed") then "" else ([.workflow_runs[]? | select(.conclusion != "cancelled" and .conclusion != "skipped" and .conclusion != "startup_failure") | (.created_at | if type == "string" then (fromdateiso8601? // empty) else empty end)] | max // 0) as $latest | (now - $latest) as $age | if $latest == 0 or $age >= 2400 then "0s" elif $age >= 1800 then "45m" else "" end end')"; then
+              --jq 'if any(.workflow_runs[]?; .status != "completed") then "" else ([.workflow_runs[]? | select(.conclusion != "cancelled" and .conclusion != "skipped" and .conclusion != "startup_failure") | (.created_at | if type == "string" then (fromdateiso8601? // empty) else empty end)] | max // 0) as $latest | (now - $latest) as $age | if $latest == 0 or $age >= 79200 then "0s" elif $age >= 12600 then "24h" elif $age >= 2400 then "4h" elif $age >= 1800 then "45m" else "" end end')"; then
               ok=1
               break
             fi
@@ -188,7 +190,7 @@ jobs:
             exit 0
           fi
           case "${sweep_since}" in
-            45m|0s)
+            45m|4h|24h|0s)
               printf 'sweep_since=%s\n' "${sweep_since}" >> "${GITHUB_OUTPUT}"
               ;;
             *)
@@ -342,6 +344,7 @@ jobs:
           OWNERS_APP_ID: ${{ needs.resolve.outputs.owners_app_id }}
           AUTO_MERGE: ${{ needs.resolve.outputs.auto_merge }}
           MERGE_METHOD: ${{ needs.resolve.outputs.merge_method }}
+          ENQUEUE: ${{ needs.resolve.outputs.enqueue }}
         run: |
           set -euo pipefail
           args=(
@@ -354,6 +357,7 @@ jobs:
             "--owners-app-id=${OWNERS_APP_ID}"
             "--auto-merge=${AUTO_MERGE}"
             "--merge-method=${MERGE_METHOD}"
+            "--enqueue=${ENQUEUE}"
           )
           if [[ "${MODE}" == "sweep" ]]; then
             exec "${BIN}" merge-queue "${args[@]}" --sweep-queued
@@ -365,9 +369,12 @@ jobs:
 
   sweep-fallback:
     needs: resolve
-    if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && needs.resolve.result == 'success' && needs.resolve.outputs.sweep_since != ''
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && needs.resolve.result == 'success' && needs.resolve.outputs.mode != 'sweep' && needs.resolve.outputs.sweep_since != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: sweep-fallback
+      cancel-in-progress: false
     permissions:
       actions: write
     steps:
@@ -380,7 +387,7 @@ jobs:
         run: |
           set -euo pipefail
           case "${SWEEP_SINCE}" in
-            45m|0s) ;;
+            45m|4h|24h|0s) ;;
             *)
               >&2 printf 'unexpected sweep_since %q\n' "${SWEEP_SINCE}"
               exit 1
@@ -390,17 +397,20 @@ jobs:
           still_needed=""
           for attempt in 1 2 3; do
             if still_needed="$(gh api "repos/${RUNNER_REPO}/actions/workflows/sweep.yaml/runs?per_page=100" \
-              --jq 'if any(.workflow_runs[]?; .status != "completed") then "" else ([.workflow_runs[]? | select(.conclusion != "cancelled" and .conclusion != "skipped" and .conclusion != "startup_failure") | (.created_at | if type == "string" then (fromdateiso8601? // empty) else empty end)] | max // 0) as $latest | (now - $latest) as $age | if $latest == 0 or $age >= 2400 then "0s" elif $age >= 1800 then "45m" else "" end end')"; then
+              --jq 'if any(.workflow_runs[]?; .status != "completed") then "" else ([.workflow_runs[]? | select(.conclusion != "cancelled" and .conclusion != "skipped" and .conclusion != "startup_failure") | (.created_at | if type == "string" then (fromdateiso8601? // empty) else empty end)] | max // 0) as $latest | (now - $latest) as $age | if $latest == 0 or $age >= 79200 then "0s" elif $age >= 12600 then "24h" elif $age >= 2400 then "4h" elif $age >= 1800 then "45m" else "" end end')"; then
               break
             fi
             if [[ "${attempt}" -lt 3 ]]; then
               sleep "$((attempt * 2))"
             fi
           done
-          if [[ "${still_needed}" != "45m" && "${still_needed}" != "0s" ]]; then
-            echo "recent or active sweep.yaml run appeared, skipping"
-            exit 0
-          fi
+          case "${still_needed}" in
+            45m|4h|24h|0s) ;;
+            *)
+              echo "recent or active sweep.yaml run appeared, skipping"
+              exit 0
+              ;;
+          esac
           payload="$(jq -nc --arg since "${still_needed}" '{ref: "main", inputs: {since: $since}}')"
           for attempt in 1 2 3; do
             if gh api --method POST "repos/${RUNNER_REPO}/actions/workflows/sweep.yaml/dispatches" --input - <<<"${payload}"; then

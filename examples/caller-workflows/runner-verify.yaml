@@ -140,8 +140,8 @@ jobs:
                   since_cfg = wd_inputs.get("since")
                   if not isinstance(since_cfg, dict) or not set(since_cfg.keys()).issubset({"type", "default", "options", "description"}):
                       sys.exit(f"{name}: unexpected keys in workflow_dispatch.inputs.since: {since_cfg!r}")
-                  if since_cfg.get("type") != "choice" or since_cfg.get("default") != "45m" or since_cfg.get("options") != ["45m", "0s"]:
-                      sys.exit(f"{name}: workflow_dispatch.inputs.since must be choice ['45m', '0s'] with default '45m'")
+                  if since_cfg.get("type") != "choice" or since_cfg.get("default") != "45m" or since_cfg.get("options") != ["45m", "4h", "24h", "0s"]:
+                      sys.exit(f"{name}: workflow_dispatch.inputs.since must be choice ['45m', '4h', '24h', '0s'] with default '45m'")
               jobs = doc.get("jobs", {})
               if len(jobs) != 1:
                   sys.exit(f"{name}: expected exactly one job")

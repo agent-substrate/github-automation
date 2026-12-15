@@ -178,7 +178,7 @@ jobs:
               ok=0
               for attempt in 1 2 3; do
                 if recent="$(gh api "repos/${OWNER}/${RUNNER_REPO}/actions/workflows/sweep.yaml/runs?per_page=100" \
-                  --jq 'any(.workflow_runs[]?; .display_title == "sweep (0s)" and (.status != "completed" or (.conclusion != "cancelled" and .conclusion != "skipped" and .conclusion != "startup_failure" and ((now - (.created_at | if type == "string" then (fromdateiso8601? // 0) else 0 end)) < 72000))))')"; then
+                  --jq 'any(.workflow_runs[]?; .display_title == "sweep (0s)" and (.status != "completed" or (.conclusion != "failure" and .conclusion != "cancelled" and .conclusion != "skipped" and .conclusion != "startup_failure" and ((now - (.created_at | if type == "string" then (fromdateiso8601? // 0) else 0 end)) < 72000))))')"; then
                   ok=1
                   break
                 fi

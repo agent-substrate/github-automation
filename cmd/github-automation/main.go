@@ -458,6 +458,7 @@ func runMergeQueue(ctx context.Context, args []string, stdout, stderr io.Writer)
 	mergeMethod := fs.String("merge-method", "SQUASH", "merge method for --auto-merge (SQUASH, MERGE, REBASE)")
 	forceDequeue := fs.Bool("dequeue", false, "force dequeue regardless of check state")
 	sweepQueued := fs.Bool("sweep-queued", false, "dequeue ineligible PRs currently in managed merge queues without enqueuing")
+	enqueue := fs.Bool("enqueue", true, "allow enqueuing eligible PRs (set false to soak OWNERS checks while still dequeuing ineligible queued PRs)")
 	dryRun := fs.Bool("dry-run", false, "evaluate without calling enqueuePullRequest/dequeuePullRequest")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -568,16 +569,14 @@ func runMergeQueue(ctx context.Context, args []string, stdout, stderr io.Writer)
 		MergeMethod:   *mergeMethod,
 		ForceDequeue:  *forceDequeue,
 		SweepQueued:   *sweepQueued,
+		NoEnqueue:     !*enqueue,
 		DryRun:        *dryRun,
 		Comment:       commentCtx,
 	})
-	if err != nil {
-		return err
-	}
 	for _, a := range actions {
 		fmt.Fprintf(stdout, "PR #%d: %s (%s)\n", a.PRNumber, a.Action, a.Reason)
 	}
-	return nil
+	return err
 }
 
 func verifyTargetRepo(ctx context.Context, client *gh.Client, owner, repo string) error {

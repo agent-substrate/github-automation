@@ -401,7 +401,7 @@ func TestMergeQueueSync(t *testing.T) {
 		}
 	})
 
-	t.Run("does not misclassify generic 403 or merge conflicts", func(t *testing.T) {
+	t.Run("does not misclassify generic 403 and skips non-CI merge blockers cleanly", func(t *testing.T) {
 		fc := &fakeClient{enqueueErr: &gh.APIError{StatusCode: 403, Message: "secondary rate limit"}}
 		seedApprovedPR(fc, 4, "PR_4", "sha4", ownersApp)
 		if _, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 4, OwnersAppID: 777}); err == nil {
@@ -413,8 +413,23 @@ func TestMergeQueueSync(t *testing.T) {
 
 		fc.enqueueErr = errors.New("github graphql error: Pull request is not mergeable due to merge conflicts")
 		acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 4, OwnersAppID: 777})
-		if err == nil || len(acts) != 0 {
-			t.Fatalf("expected merge conflict to surface as error, got acts=%+v err=%v", acts, err)
+		if err != nil || len(acts) != 1 || acts[0].Action != "not_mergeable" {
+			t.Fatalf("expected merge conflict to return not_mergeable without error, got acts=%+v err=%v", acts, err)
+		}
+	})
+
+	t.Run("NoEnqueue skips enqueueing while still dequeuing ineligible queued PRs", func(t *testing.T) {
+		fc := &fakeClient{}
+		seedApprovedPR(fc, 8, "PR_8", "sha8", ownersApp)
+		acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 8, OwnersAppID: 777, NoEnqueue: true})
+		if err != nil || len(acts) != 1 || acts[0].Action != "noop" || len(fc.enqueued) != 0 {
+			t.Fatalf("expected NoEnqueue to skip enqueue, got acts=%+v enqueued=%v err=%v", acts, fc.enqueued, err)
+		}
+		fc.mqEntries = map[string][]gh.MergeQueueEntry{"main": {{PRNumber: 8}}}
+		fc.prs[8].Labels = []gh.Label{{Name: DefaultHoldLabel}}
+		acts, err = Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 8, OwnersAppID: 777, NoEnqueue: true})
+		if err != nil || len(acts) != 1 || acts[0].Action != "dequeued" || len(fc.dequeued) != 1 {
+			t.Fatalf("expected NoEnqueue to still dequeue held queued PR, got acts=%+v dequeued=%v err=%v", acts, fc.dequeued, err)
 		}
 	})
 
