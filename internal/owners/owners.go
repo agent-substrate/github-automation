@@ -519,13 +519,21 @@ func IsRootOnlyPath(filePath string) bool {
 	if c == "OWNERS_ALIASES" || strings.HasPrefix(c, "OWNERS_ALIASES/") {
 		return true
 	}
+	if c == "OWNERS" {
+		return true
+	}
 	segs := strings.Split(c, "/")
-	for i, seg := range segs {
-		if seg == "OWNERS" && !isIgnoredOwnersDir(strings.Join(segs[:i], "/")) {
+	// non-terminal OWNERS directory segments stay root-only; terminal <dir>/OWNERS outside .github follows directory ownership
+	for i := 0; i < len(segs)-1; i++ {
+		if segs[i] == "OWNERS" && !isIgnoredOwnersDir(strings.Join(segs[:i], "/")) {
 			return true
 		}
 	}
 	return false
+}
+
+func isActiveOwnersFilePath(clean string) bool {
+	return path.Base(clean) == "OWNERS" && !isIgnoredOwnersDir(path.Dir(clean))
 }
 
 // isIgnoredOwnersDir reports whether OWNERS files under cleaned directory dir are ignored.
@@ -578,6 +586,13 @@ func (t *Tree) ApproversForPath(filePath string) []string {
 			break
 		}
 		dir = path.Dir(dir)
+	}
+
+	if isActiveOwnersFilePath(c) {
+		// root approvers can always edit or recover any OWNERS file, even under no_parent_owners
+		for _, a := range t.byDir["."].Approvers {
+			seen[a] = struct{}{}
+		}
 	}
 
 	out := make([]string, 0, len(seen))
@@ -769,68 +784,85 @@ func LoadFromSHA(ctx context.Context, r RepoReader, owner, repo, sha string, cha
 	return tree, nil
 }
 
-func resolveTruncatedOwners(ctx context.Context, r RepoReader, owner, repo, rootSHA string, candidates []string) ([]string, error) {
-	dirCache := make(map[string]map[string]gh.TreeEntry, len(candidates))
-	var loadDir func(dir string) (map[string]gh.TreeEntry, bool, error)
-	loadDir = func(dir string) (map[string]gh.TreeEntry, bool, error) {
-		if cached, seen := dirCache[dir]; seen {
-			return cached, cached != nil, nil
-		}
-		treeSHA := rootSHA
-		if dir != "" {
-			parent, name := "", dir
-			if idx := strings.LastIndexByte(dir, '/'); idx >= 0 {
-				parent, name = dir[:idx], dir[idx+1:]
-			}
-			parentEntries, exists, err := loadDir(parent)
-			if err != nil || !exists {
-				if err == nil {
-					dirCache[dir] = nil
-				}
-				return nil, false, err
-			}
-			entry, ok := parentEntries[name]
-			if !ok {
-				dirCache[dir] = nil
-				return nil, false, nil
-			}
-			if entry.Mode == "120000" {
-				return nil, false, fmt.Errorf("ancestor directory %q at %s is a symlink", dir, rootSHA)
-			}
-			if entry.Type != "tree" {
-				dirCache[dir] = nil
-				return nil, false, nil
-			}
-			if entry.SHA == "" {
-				return nil, false, fmt.Errorf("directory tree entry %q at %s has empty sha", dir, rootSHA)
-			}
-			treeSHA = entry.SHA
-		}
-		entries, truncated, err := r.ListTreeNonRecursive(ctx, owner, repo, treeSHA)
-		if err != nil {
-			return nil, false, fmt.Errorf("failed to list git tree for %q at %s: %w", dir, rootSHA, err)
-		}
-		if truncated {
-			return nil, false, fmt.Errorf("git tree for directory %q at %s was truncated", dir, rootSHA)
-		}
-		byName := make(map[string]gh.TreeEntry, len(entries))
-		for _, entry := range entries {
-			if _, dup := byName[entry.Path]; dup {
-				return nil, false, fmt.Errorf("duplicate git tree entry %q in %q at %s", entry.Path, dir, rootSHA)
-			}
-			byName[entry.Path] = entry
-		}
-		dirCache[dir] = byName
-		return byName, true, nil
-	}
+type dirTreeLoader struct {
+	r        RepoReader
+	owner    string
+	repo     string
+	rootSHA  string
+	dirCache map[string]map[string]gh.TreeEntry
+}
 
+func newDirTreeLoader(r RepoReader, owner, repo, rootSHA string) *dirTreeLoader {
+	return &dirTreeLoader{
+		r:        r,
+		owner:    owner,
+		repo:     repo,
+		rootSHA:  rootSHA,
+		dirCache: make(map[string]map[string]gh.TreeEntry),
+	}
+}
+
+func (l *dirTreeLoader) loadDir(ctx context.Context, dir string) (map[string]gh.TreeEntry, bool, error) {
+	if cached, seen := l.dirCache[dir]; seen {
+		return cached, cached != nil, nil
+	}
+	treeSHA := l.rootSHA
+	if dir != "" {
+		parent, name := "", dir
+		if idx := strings.LastIndexByte(dir, '/'); idx >= 0 {
+			parent, name = dir[:idx], dir[idx+1:]
+		}
+		parentEntries, exists, err := l.loadDir(ctx, parent)
+		if err != nil || !exists {
+			if err == nil {
+				l.dirCache[dir] = nil
+			}
+			return nil, false, err
+		}
+		entry, ok := parentEntries[name]
+		if !ok {
+			l.dirCache[dir] = nil
+			return nil, false, nil
+		}
+		if entry.Mode == "120000" {
+			return nil, false, fmt.Errorf("ancestor directory %q at %s is a symlink", dir, l.rootSHA)
+		}
+		if entry.Type != "tree" {
+			l.dirCache[dir] = nil
+			return nil, false, nil
+		}
+		if entry.SHA == "" {
+			return nil, false, fmt.Errorf("directory tree entry %q at %s has empty sha", dir, l.rootSHA)
+		}
+		treeSHA = entry.SHA
+	}
+	entries, truncated, err := l.r.ListTreeNonRecursive(ctx, l.owner, l.repo, treeSHA)
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to list git tree for %q at %s: %w", dir, l.rootSHA, err)
+	}
+	if truncated {
+		return nil, false, fmt.Errorf("git tree for directory %q at %s was truncated", dir, l.rootSHA)
+	}
+	byName := make(map[string]gh.TreeEntry, len(entries))
+	for _, entry := range entries {
+		if _, dup := byName[entry.Path]; dup {
+			return nil, false, fmt.Errorf("duplicate git tree entry %q in %q at %s", entry.Path, dir, l.rootSHA)
+		}
+		byName[entry.Path] = entry
+	}
+	l.dirCache[dir] = byName
+	return byName, true, nil
+}
+
+func resolveTruncatedOwners(ctx context.Context, r RepoReader, owner, repo, rootSHA string, candidates []string) ([]string, error) {
+	loader := newDirTreeLoader(r, owner, repo, rootSHA)
 	var found []string
 	for _, cand := range candidates {
 		dir := path.Dir(cand)
 		if dir == "." {
 			dir = ""
 		}
-		entries, exists, err := loadDir(dir)
+		entries, exists, err := loader.loadDir(ctx, dir)
 		if err != nil {
 			return nil, err
 		}
@@ -852,6 +884,75 @@ func resolveTruncatedOwners(ctx context.Context, r RepoReader, owner, repo, root
 		found = append(found, cand)
 	}
 	return found, nil
+}
+
+// ValidateChangedOwners verifies any active OWNERS or OWNERS_ALIASES paths in changedPaths at sha
+// so a PR cannot land invalid OWNERS syntax, symlinks, OWNERS_ALIASES, or delete root OWNERS.
+func ValidateChangedOwners(ctx context.Context, r RepoReader, owner, repo, sha string, changedPaths []string) error {
+	var targets []string
+	seen := make(map[string]struct{})
+	for _, raw := range changedPaths {
+		clean, err := CleanPath(raw)
+		if err != nil {
+			return err
+		}
+		if !isRootOwnersAliasesPath(clean) && !isActiveOwnersFilePath(clean) {
+			continue
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		targets = append(targets, clean)
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	slices.Sort(targets)
+	loader := newDirTreeLoader(r, owner, repo, sha)
+	for _, target := range targets {
+		dir := path.Dir(target)
+		if dir == "." {
+			dir = ""
+		}
+		base := path.Base(target)
+		entries, exists, err := loader.loadDir(ctx, dir)
+		if err != nil {
+			return err
+		}
+		var entry gh.TreeEntry
+		var present bool
+		if exists {
+			entry, present = entries[base]
+		}
+		if isRootOwnersAliasesPath(target) {
+			if present && entry.Type != "tree" {
+				return fmt.Errorf("OWNERS_ALIASES is not supported (%q at %s)", target, sha)
+			}
+			continue
+		}
+		if !present || entry.Type == "tree" {
+			if target == "OWNERS" {
+				return fmt.Errorf("root OWNERS file cannot be deleted (at %s)", sha)
+			}
+			continue
+		}
+		if entry.Mode != "100644" {
+			return fmt.Errorf("OWNERS entry %q at %s has mode %q, expected 100644", target, sha, entry.Mode)
+		}
+		data, err := r.GetFileRaw(ctx, owner, repo, sha, target)
+		if err != nil {
+			return fmt.Errorf("failed to read %q at %s: %w", target, sha, err)
+		}
+		cfg, err := Parse(data)
+		if err != nil {
+			return fmt.Errorf("invalid %q at %s: %w", target, sha, err)
+		}
+		if target == "OWNERS" && len(cfg.Approvers) == 0 {
+			return fmt.Errorf("root OWNERS at %s must list at least one approver", sha)
+		}
+	}
+	return nil
 }
 
 func isOwnersEntryPath(p string) bool {

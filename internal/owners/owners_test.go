@@ -268,14 +268,19 @@ func TestTreeApproversForPath(t *testing.T) {
 		{file: "pkg/net/sub/foo.go", want: []string{"netowner", "roota", "rootb"}},
 		{file: "plugins/isolated/main.go", want: []string{"plugowner"}},
 		{file: "plugins/isolated/sub/a.go", want: []string{"plugowner", "subowner"}},
-		// OWNERS files and any file beneath an OWNERS directory segment require root OWNERS only
+		// root OWNERS, OWNERS_ALIASES, and non-terminal OWNERS directory segments require root OWNERS only
 		{file: "OWNERS", want: []string{"roota", "rootb"}},
-		{file: "pkg/net/OWNERS", want: []string{"roota", "rootb"}},
 		{file: "pkg/net/OWNERS/file.go", want: []string{"roota", "rootb"}},
-		{file: "plugins/isolated/OWNERS", want: []string{"roota", "rootb"}},
 		{file: "OWNERS_ALIASES", want: []string{"roota", "rootb"}},
 		{file: "OWNERS_ALIASES/file.go", want: []string{"roota", "rootb"}},
-		// all paths under .github always require root OWNERS only
+		// subdirectory OWNERS follow directory ownership and keep root approvers eligible even under no_parent_owners
+		{file: "pkg/net/OWNERS", want: []string{"netowner", "roota", "rootb"}},
+		{file: "pkg/net/sub/OWNERS", want: []string{"netowner", "roota", "rootb"}},
+		{file: "plugins/isolated/OWNERS", want: []string{"plugowner", "roota", "rootb"}},
+		{file: "plugins/isolated/sub/OWNERS", want: []string{"plugowner", "roota", "rootb", "subowner"}},
+		// all paths under .github (including .github/OWNERS) always require root OWNERS only
+		{file: ".github/OWNERS", want: []string{"roota", "rootb"}},
+		{file: ".github/workflows/OWNERS", want: []string{"roota", "rootb"}},
 		{file: ".github/workflows/pr.yaml", want: []string{"roota", "rootb"}},
 		{file: ".github/CODEOWNERS", want: []string{"roota", "rootb"}},
 		{file: ".github/actions/build/action.yaml", want: []string{"roota", "rootb"}},
@@ -567,21 +572,24 @@ func TestLoadFromBranchModeAndAncestorScoping(t *testing.T) {
 			t.Fatalf("expected vendored OWNERS file edit not to force root-only escalation, got %v", got)
 		}
 
-		// root escalation still protects active OWNERS (including as a directory segment) and .github/**
+		// root escalation still protects root OWNERS, non-terminal OWNERS directory segments, and .github/**
 		for _, rootOnly := range []string{
-			"vendor/OWNERS",
+			"OWNERS",
 			"vendor/OWNERS/foo",
-			"pkg/vendor/OWNERS",
 			"pkg/vendor/OWNERS/foo",
 			"pkg/OWNERS/node_modules/x",
 			"OWNERS/vendor/foo/x",
+			".github/OWNERS",
 			".github/vendor/pkg/OWNERS",
 		} {
 			if !IsRootOnlyPath(rootOnly) {
 				t.Errorf("expected %q to remain root-only", rootOnly)
 			}
 		}
+		// active subdirectory OWNERS and ignored vendored OWNERS paths are not root-only
 		for _, notRootOnly := range []string{
+			"vendor/OWNERS",
+			"pkg/vendor/OWNERS",
 			"vendor/k8s.io/client-go/OWNERS",
 			"vendor/k8s.io/OWNERS/sub/file.go",
 			"pkg/vendor/dep/OWNERS",
@@ -589,7 +597,7 @@ func TestLoadFromBranchModeAndAncestorScoping(t *testing.T) {
 			"node_modules/OWNERS",
 		} {
 			if IsRootOnlyPath(notRootOnly) {
-				t.Errorf("expected ignored vendored OWNERS path %q not to be root-only", notRootOnly)
+				t.Errorf("expected %q not to be root-only", notRootOnly)
 			}
 		}
 
@@ -718,4 +726,70 @@ func TestLoadFromBranchModeAndAncestorScoping(t *testing.T) {
 			t.Fatal("expected LoadFromLocalDir with root OWNERS_ALIASES to fail closed")
 		}
 	})
+}
+
+func TestValidateChangedOwners(t *testing.T) {
+	baseReader := func() *fakeRepoReader {
+		return &fakeRepoReader{
+			dirTrees: map[string][]gh.TreeEntry{
+				"head1": {
+					{Path: "OWNERS", Type: "blob", Mode: "100644", SHA: "b-root"},
+					{Path: "pkg", Type: "tree", Mode: "040000", SHA: "t-pkg"},
+				},
+				"t-pkg": {
+					{Path: "OWNERS", Type: "blob", Mode: "100644", SHA: "b-pkg"},
+				},
+			},
+			files: map[string][]byte{
+				"OWNERS":     []byte("approvers:\n  - root\n"),
+				"pkg/OWNERS": []byte("approvers:\n  - alice\n"),
+			},
+		}
+	}
+
+	// Non-OWNERS changes and vendored OWNERS do zero tree lookups.
+	if err := ValidateChangedOwners(context.Background(), &fakeRepoReader{}, "o", "r", "head1", []string{"README.md", "vendor/dep/OWNERS", "node_modules/x/OWNERS"}); err != nil {
+		t.Fatalf("expected non-OWNERS/vendored paths to pass without API calls, got %v", err)
+	}
+	// Valid root + subdirectory OWNERS pass.
+	if err := ValidateChangedOwners(context.Background(), baseReader(), "o", "r", "head1", []string{"OWNERS", "pkg/OWNERS"}); err != nil {
+		t.Fatalf("expected valid OWNERS to pass, got %v", err)
+	}
+	// Deleting a subdirectory OWNERS passes.
+	if err := ValidateChangedOwners(context.Background(), baseReader(), "o", "r", "head1", []string{"pkg/sub/OWNERS"}); err != nil {
+		t.Fatalf("expected deleted subdirectory OWNERS to pass, got %v", err)
+	}
+	// Deleting root OWNERS fails.
+	rDelRoot := baseReader()
+	rDelRoot.dirTrees["head1"] = []gh.TreeEntry{{Path: "pkg", Type: "tree", Mode: "040000", SHA: "t-pkg"}}
+	if err := ValidateChangedOwners(context.Background(), rDelRoot, "o", "r", "head1", []string{"OWNERS"}); err == nil {
+		t.Fatal("expected deleting root OWNERS to fail")
+	}
+	// Root OWNERS without approvers fails.
+	rEmptyRoot := baseReader()
+	rEmptyRoot.files["OWNERS"] = []byte("reviewers:\n  - alice\n")
+	if err := ValidateChangedOwners(context.Background(), rEmptyRoot, "o", "r", "head1", []string{"OWNERS"}); err == nil {
+		t.Fatal("expected root OWNERS with empty approvers to fail")
+	}
+	// Invalid subdirectory OWNERS syntax fails.
+	rBadSub := baseReader()
+	rBadSub.files["pkg/OWNERS"] = []byte("emeritus_approvers:\n  - alice\n")
+	if err := ValidateChangedOwners(context.Background(), rBadSub, "o", "r", "head1", []string{"pkg/OWNERS"}); err == nil {
+		t.Fatal("expected invalid subdirectory OWNERS syntax to fail")
+	}
+	// Symlink subdirectory OWNERS fails.
+	rSym := baseReader()
+	rSym.dirTrees["t-pkg"] = []gh.TreeEntry{{Path: "OWNERS", Type: "blob", Mode: "120000", SHA: "b-sym"}}
+	if err := ValidateChangedOwners(context.Background(), rSym, "o", "r", "head1", []string{"pkg/OWNERS"}); err == nil {
+		t.Fatal("expected symlink subdirectory OWNERS to fail")
+	}
+	// Adding root OWNERS_ALIASES fails; deleting it passes.
+	rAlias := baseReader()
+	rAlias.dirTrees["head1"] = append(rAlias.dirTrees["head1"], gh.TreeEntry{Path: "OWNERS_ALIASES", Type: "blob", Mode: "100644", SHA: "b-a"})
+	if err := ValidateChangedOwners(context.Background(), rAlias, "o", "r", "head1", []string{"OWNERS_ALIASES"}); err == nil {
+		t.Fatal("expected adding OWNERS_ALIASES to fail")
+	}
+	if err := ValidateChangedOwners(context.Background(), baseReader(), "o", "r", "head1", []string{"OWNERS_ALIASES"}); err != nil {
+		t.Fatalf("expected deleting OWNERS_ALIASES to pass, got %v", err)
+	}
 }
