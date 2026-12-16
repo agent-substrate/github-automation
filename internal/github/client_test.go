@@ -774,6 +774,137 @@ func TestClientHardening(t *testing.T) {
 			t.Error("expected GraphQL RATE_LIMITED to be a rate-limit error")
 		}
 	})
+
+	t.Run("lists, adds, and removes labels with URL escaping, 5xx retry, and 404 no-op", func(t *testing.T) {
+		var (
+			srv       *httptest.Server
+			added     []string
+			deleted   []string
+			delete404 bool
+			postCalls int
+			delCalls  int
+		)
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.RequestURI() == "/repos/o/r/labels?per_page=100":
+				w.Header().Set("Link", `<`+srv.URL+`/repos/o/r/labels?per_page=100&page=2>; rel="next"`)
+				_, _ = w.Write([]byte(`[{"name":"area/microVM"},{"name":"good first issue"}]`))
+			case r.Method == http.MethodGet && r.URL.RequestURI() == "/repos/o/r/labels?per_page=100&page=2":
+				_, _ = w.Write([]byte(`[{"name":"ready-for-pr"}]`))
+			case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/issues/7/labels":
+				postCalls++
+				if postCalls == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				var payload struct {
+					Labels []string `json:"labels"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Errorf("decode add labels payload: %v", err)
+				}
+				added = append(added, payload.Labels...)
+				_, _ = w.Write([]byte(`[]`))
+			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.EscapedPath(), "/repos/o/r/issues/7/labels/"):
+				escaped := strings.TrimPrefix(r.URL.EscapedPath(), "/repos/o/r/issues/7/labels/")
+				if escaped == "area%2FmicroVM" {
+					delCalls++
+					if delCalls == 1 {
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+				}
+				deleted = append(deleted, escaped)
+				if escaped == "absent" {
+					delete404 = true
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"message":"Label does not exist"}`))
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`[]`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := NewClient("tok", WithBaseURL(srv.URL))
+		c.sleepFn = func(context.Context, time.Duration) error { return nil }
+		labels, err := c.ListRepoLabels(context.Background(), "o", "r")
+		if err != nil || len(labels) != 3 || labels[0].Name != "area/microVM" || labels[2].Name != "ready-for-pr" {
+			t.Fatalf("unexpected ListRepoLabels: labels=%+v err=%v", labels, err)
+		}
+		if err := c.AddLabels(context.Background(), "o", "r", 7, nil); err != nil {
+			t.Fatalf("empty AddLabels should be no-op: %v", err)
+		}
+		if err := c.AddLabels(context.Background(), "o", "r", 7, []string{"area/microVM", "good first issue"}); err != nil {
+			t.Fatalf("AddLabels error: %v", err)
+		}
+		if postCalls != 2 || !slices.Equal(added, []string{"area/microVM", "good first issue"}) {
+			t.Fatalf("unexpected added labels=%v postCalls=%d", added, postCalls)
+		}
+		for _, name := range []string{"area/microVM", "good first issue", "absent"} {
+			if err := c.RemoveLabel(context.Background(), "o", "r", 7, name); err != nil {
+				t.Fatalf("RemoveLabel(%q) error: %v", name, err)
+			}
+		}
+		wantDeleted := []string{"area%2FmicroVM", "good%20first%20issue", "absent"}
+		if delCalls != 2 || !slices.Equal(deleted, wantDeleted) || !delete404 {
+			t.Fatalf("unexpected deleted escaped paths=%v want=%v delCalls=%d delete404=%v", deleted, wantDeleted, delCalls, delete404)
+		}
+	})
+
+	t.Run("LatestLabelEventTimes reverse-paginates, tracks human vs bot, and fails closed", func(t *testing.T) {
+		wantAny := time.Date(2026, 12, 16, 1, 17, 58, 0, time.UTC)
+		wantHuman := time.Date(2026, 12, 16, 1, 16, 39, 0, time.UTC)
+		page := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			page++
+			if page == 1 {
+				_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"timelineItems":{"pageInfo":{"hasPreviousPage":true,"startCursor":"c1"},"nodes":[{"__typename":"LabeledEvent","createdAt":"2026-12-16T01:18:00Z","actor":{"__typename":"User"},"label":null},{"__typename":"UnlabeledEvent","createdAt":"2026-12-16T01:17:58Z","actor":{"__typename":"Bot"},"label":{"name":"do not merge"}}]}}}}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"timelineItems":{"pageInfo":{"hasPreviousPage":false,"startCursor":""},"nodes":[{"__typename":"LabeledEvent","createdAt":"2026-12-16T01:16:39Z","actor":{"__typename":"User"},"label":{"name":"DO NOT MERGE"}}]}}}}}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient("tok", WithGraphQLURL(srv.URL))
+		got, err := c.LatestLabelEventTimes(context.Background(), "o", "r", 20, "DO NOT MERGE")
+		if err != nil || !got.LatestAny.Equal(wantAny) || !got.LatestAnyLabeled.Equal(wantHuman) || !got.LatestHuman.Equal(wantHuman) || page != 2 {
+			t.Fatalf("LatestLabelEventTimes got (%+v, %v) page=%d, want any=%v labeled=%v human=%v page=2", got, err, page, wantAny, wantHuman, wantHuman)
+		}
+
+		// zero matching events returns zero times
+		srvEmpty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"timelineItems":{"pageInfo":{"hasPreviousPage":false,"startCursor":""},"nodes":[]}}}}}`))
+		}))
+		defer srvEmpty.Close()
+		if gotZero, err := NewClient("tok", WithGraphQLURL(srvEmpty.URL)).LatestLabelEventTimes(context.Background(), "o", "r", 20, "DO NOT MERGE"); err != nil || !gotZero.LatestAny.IsZero() || !gotZero.LatestAnyLabeled.IsZero() || !gotZero.LatestHuman.IsZero() {
+			t.Fatalf("expected zero times for empty timeline, got (%+v, %v)", gotZero, err)
+		}
+
+		badBodies := []string{
+			`{"data":{"repository":null}}`,
+			`{"data":{"repository":{"pullRequest":null}}}`,
+			`{"data":{"repository":{"pullRequest":{"timelineItems":null}}}}`,
+			`{"data":{"repository":{"pullRequest":{"timelineItems":{"pageInfo":{"hasPreviousPage":false},"nodes":null}}}}}`,
+			`{"data":{"repository":{"pullRequest":{"timelineItems":{"pageInfo":{"hasPreviousPage":false},"nodes":[null]}}}}}`,
+			`{"data":{"repository":{"pullRequest":{"timelineItems":{"pageInfo":{"hasPreviousPage":false},"nodes":[{"__typename":"ClosedEvent","createdAt":"2026-12-16T01:17:58Z"}]}}}}}`,
+			`{"data":{"repository":{"pullRequest":{"timelineItems":{"pageInfo":{"hasPreviousPage":false},"nodes":[{"__typename":"LabeledEvent","createdAt":""}]}}}}}`,
+			`{"data":{"repository":{"pullRequest":{"timelineItems":{"pageInfo":{"hasPreviousPage":false},"nodes":[{"__typename":"LabeledEvent","createdAt":"bad-ts"}]}}}}}`,
+			`{"data":{"repository":{"pullRequest":{"timelineItems":{"pageInfo":{"hasPreviousPage":true,"startCursor":""},"nodes":[]}}}}}`,
+		}
+		for _, body := range badBodies {
+			srvBad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			if _, err := NewClient("tok", WithGraphQLURL(srvBad.URL)).LatestLabelEventTimes(context.Background(), "o", "r", 20, "DO NOT MERGE"); err == nil {
+				t.Errorf("expected fail-closed error for %s", body)
+			}
+			srvBad.Close()
+		}
+	})
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

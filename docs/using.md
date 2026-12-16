@@ -16,15 +16,17 @@ For exact parsing rules and edge cases, see [pr-gate](pr-gate.md), [owners](owne
 
 ## Reviewing And Running Commands (Reviewers)
 
-Anyone listed under `reviewers` or `approvers` in any `OWNERS` file on the repository's default branch (usually `main`) who is an organization member or repository collaborator can use slash commands in pull request comments. Put each command alone on its own line (case-insensitive), outside fenced code blocks, HTML comments, and blockquotes (`>`). Lines with trailing text are ignored.
+Anyone listed under `reviewers` or `approvers` in any `OWNERS` file on the repository's default branch (usually `main`) who is an organization member or repository collaborator (including `Read` access) can use slash commands in comments. Put each command on its own line (case-insensitive), outside fenced code blocks, HTML comments, and blockquotes (`>`). `/retest`, `/ok-to-test`, `/enqueue`, and `/hold cancel` ignore lines with trailing text; `/hold [reason]` accepts an optional reason, and `/label` / `/remove-label` take one label name per line.
 
-| Command | Effect | Notes |
-|---|---|---|
-| `/ok-to-test` | Approves pending first-time fork workflow runs (`pull_request` and `pull_request_review`) on the current head commit | Cannot be run by the pull request author; only approves runs created at or before the comment |
-| `/retest` | Reruns failed or timed-out jobs (or the full workflow if cancelled) for the latest completed `pull_request` runs on the current head commit | Skips `automation-nudge.yaml`, `owners-review-trigger.yaml`, `pr-gate.yaml`, and `retest.yaml` by default |
-| `/enqueue` | Asks the merge bot to re-add an already-approved, green pull request to the merge queue (for example after a CI flake evicted it) | Runs the same `owners`, draft, and hold checks as automatic enqueuing |
+| Command | Where | Who | Effect | Notes |
+|---|---|---|---|---|
+| `/ok-to-test` | PRs | Reviewers & Approvers | Approves pending first-time fork workflow runs (`pull_request` and `pull_request_review`) on the current head commit | Cannot be run by the pull request author; only approves runs created at or before the comment |
+| `/retest` | PRs | Reviewers & Approvers | Reruns failed or timed-out jobs (or the full workflow if cancelled) for the latest completed `pull_request` runs on the current head commit | Skips `automation-nudge.yaml`, `owners-review-trigger.yaml`, `pr-gate.yaml`, `retest.yaml`, and `label.yaml` by default |
+| `/enqueue` | PRs | Reviewers & Approvers | Asks the merge bot to re-add an already-approved, green pull request to the merge queue (for example after a CI flake evicted it) | Runs the same `owners`, draft, and hold checks as automatic enqueuing |
+| `/label <name>`, `/remove-label <name>` | Issues & PRs | Reviewers & Approvers (tiered) | Adds or removes an existing repository label (one label per line, case-insensitive match) | Never creates new labels; `ready-for-pr` requires an `OWNERS` approver; `DO NOT MERGE`, `needs-dco`, `milestone-ack`, and `skip-issue-check` are always denied (requires `label.yaml` on the repo) |
+| `/hold [reason]`, `/hold cancel` | PRs | Approvers only | Adds or removes `DO NOT MERGE` on an open pull request and immediately refreshes `owners` and the merge queue | `/hold cancel` must be alone on its own line and unedited; reviewer-only `OWNERS` entries cannot hold or unhold |
 
-Listing someone in `reviewers` grants these commands and the `release-*` cherry-pick issue-gate exemption. It does not satisfy `owners` approval.
+Listing someone in `reviewers` grants these reviewer-tier commands and the `release-*` cherry-pick issue-gate exemption. It does not satisfy `owners` approval, `/hold`, or `ready-for-pr`.
 
 ## Approving, Holding, And Special Cases (Approvers)
 
@@ -32,6 +34,6 @@ Listing someone in `reviewers` grants these commands and the `release-*` cherry-
 - **Directory `OWNERS` and root-only paths.** Approvers in a directory can approve adding or editing `OWNERS` files in their directory and subdirectories (with normal non-self review, and `owners-check` validates changed `OWNERS` files before merge). Root `OWNERS`, `.github`, and anything under `.github/` always require a root `OWNERS` approver.
 - **No self-approval.** You cannot approve your own pull request.
 - **Withdrawing approval.** Submit **Request changes** or dismiss your own approving review to remove your approval. There is no cross-approver veto: a **Request changes** review only withdraws that reviewer's own approval. Comment-only reviews do not change approval state.
-- **Holding a pull request.** Add the `DO NOT MERGE` label (there is no `/hold` slash command). Holding blocks `owners` and removes the pull request from the merge queue. If you need to pull a change out of the queue immediately without waiting for the bot, also click GitHub's **Remove from queue** button.
+- **Holding a pull request.** Comment `/hold` (or `/hold <reason>`, and `/hold cancel` to release) as any `OWNERS` approver, or toggle the `DO NOT MERGE` label directly if you have GitHub label permissions. Holding blocks `owners` and removes the pull request from the merge queue. If you need to pull a change out of the queue immediately without waiting for the bot, also click GitHub's **Remove from queue** button.
 - **Fork pull requests editing `.github/workflows/*`.** The merge bot intentionally lacks `workflows: write`, so GitHub rejects automatic enqueuing for those pull requests. When that happens, the bot comments asking a maintainer with Write access to add the pull request to the merge queue manually.
 - **Delayed refresh after a missed event or `OWNERS` edit.** Changes to `**/OWNERS` on managed branches trigger a sweep, catch-up sweeps run on PR activity whenever sweeps are over 30 minutes old, and enrolled repositories trigger a daily full sweep. Sweeps update `owners` checks and dequeue pull requests that lost approval or gained `DO NOT MERGE`, but they never enqueue pull requests automatically; comment `/enqueue` if an approved, green pull request was not queued.

@@ -39,7 +39,7 @@ options:
 - Pull requests with zero changed files still require a root `OWNERS` approver.
 - Renames require coverage for both `filename` and `previous_filename`.
 - Pull requests or merge-group commits at or above 3000 files, or where the paginated `/pulls/{n}/files` count does not match `pr.changed_files`, fail closed.
-- `reviewers` does not grant approval. It grants `/retest`, `/ok-to-test`, `/enqueue`, and the `release-*` cherry-pick exemption in `pr-gate`. See [docs/commands.md](commands.md) and [docs/pr-gate.md](pr-gate.md).
+- `reviewers` does not grant approval, `/hold`, or `ready-for-pr`. It grants `/retest`, `/ok-to-test`, `/enqueue`, non-sensitive `/label` and `/remove-label`, and the `release-*` cherry-pick exemption in `pr-gate`. See [docs/commands.md](commands.md) and [docs/pr-gate.md](pr-gate.md).
 
 ## Review Rules
 

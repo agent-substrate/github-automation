@@ -29,6 +29,7 @@ import (
 	"time"
 
 	gh "github.com/agent-substrate/github-automation/internal/github"
+	"github.com/agent-substrate/github-automation/internal/label"
 	"github.com/agent-substrate/github-automation/internal/mergequeue"
 	"github.com/agent-substrate/github-automation/internal/ownerscheck"
 	"github.com/agent-substrate/github-automation/internal/prgate"
@@ -53,6 +54,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runPRGate(ctx, args[1:], stdout, stderr)
 	case "retest":
 		return runRetest(ctx, args[1:], stdout, stderr)
+	case "label":
+		return runLabel(ctx, args[1:], stdout, stderr)
+	case "hold":
+		return runHold(ctx, args[1:], stdout, stderr)
 	case "owners-check":
 		return runOwnersCheck(ctx, args[1:], stdout, stderr)
 	case "merge-queue":
@@ -74,6 +79,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Subcommands:")
 	fmt.Fprintln(w, "  pr-gate       enforce ready-for-pr issue gate on a pull request")
 	fmt.Fprintln(w, "  retest        handle /retest and /ok-to-test slash commands on a PR comment")
+	fmt.Fprintln(w, "  label         handle /label and /remove-label slash commands on an issue or PR comment")
+	fmt.Fprintln(w, "  hold          handle /hold and /hold cancel slash commands on a PR comment")
 	fmt.Fprintln(w, "  owners-check  evaluate OWNERS approvals for a PR, head SHA, or merge group")
 	fmt.Fprintln(w, "  merge-queue    enqueue approved PRs, handle /enqueue comments, or dequeue held/unapproved PRs")
 	fmt.Fprintln(w, "  runner-config  validate repos.json and resolve automation-runner workflow inputs")
@@ -98,8 +105,10 @@ type eventPayload struct {
 		PullRequest json.RawMessage `json:"pull_request"`
 	} `json:"issue"`
 	Comment *struct {
+		ID        int64   `json:"id"`
 		Body      string  `json:"body"`
 		CreatedAt string  `json:"created_at"`
+		UpdatedAt string  `json:"updated_at"`
 		User      gh.User `json:"user"`
 	} `json:"comment"`
 	WorkflowRun *struct {
@@ -156,6 +165,14 @@ func splitCSV(s string) []string {
 		if p != "" {
 			out = append(out, p)
 		}
+	}
+	return out
+}
+
+func splitCSVOrEmpty(s string) []string {
+	out := splitCSV(s)
+	if out == nil {
+		return []string{}
 	}
 	return out
 }
@@ -325,6 +342,247 @@ func runRetest(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 	fmt.Fprintf(stdout, "PR #%d: authorized=%v rerun=%v approved=%v skipped=%q\n",
 		*prNum, res.Authorized, res.RerunIDs, res.ApprovedIDs, res.SkippedCause)
+	return nil
+}
+
+func runLabel(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("label", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	repoFlag := fs.String("repo", os.Getenv("GITHUB_REPOSITORY"), "target owner/repo")
+	eventPath := fs.String("event-path", os.Getenv("GITHUB_EVENT_PATH"), "path to GitHub Actions event JSON")
+	issueNum := fs.Int("issue", 0, "issue or pull request number")
+	commentAuthor := fs.String("author", "", "comment author login")
+	commentBody := fs.String("body", "", "comment body text")
+	defaultBranch := fs.String("default-branch", label.DefaultBranch, "default branch for OWNERS lookup")
+	extraDeniedLabels := fs.String("extra-denied-labels", "", "comma-separated extra labels never allowed via /label (added to built-in denied labels)")
+	approverLabels := fs.String("approver-labels", strings.Join(label.DefaultApproverLabels, ","), "comma-separated labels requiring an OWNERS approver")
+	rootOwnerLabels := fs.String("root-owner-labels", "", "comma-separated labels requiring a root OWNERS approver")
+	dryRun := fs.Bool("dry-run", false, "evaluate without adding or removing labels")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	owner, repo, err := splitRepo(*repoFlag)
+	if err != nil {
+		return err
+	}
+	ev, err := loadEventPayload(*eventPath)
+	if err != nil {
+		return err
+	}
+	if ev.Comment != nil || ev.Issue != nil || strings.EqualFold(os.Getenv("GITHUB_EVENT_NAME"), "issue_comment") {
+		if ev.Action != "" && ev.Action != "created" {
+			fmt.Fprintf(stdout, "Ignoring issue_comment action %q.\n", ev.Action)
+			return nil
+		}
+	}
+	var authorType string
+	if *issueNum == 0 && ev.Issue != nil {
+		*issueNum = ev.Issue.Number
+	}
+	if ev.Comment != nil {
+		if *commentAuthor == "" {
+			*commentAuthor = ev.Comment.User.Login
+		}
+		authorType = ev.Comment.User.Type
+		if *commentBody == "" {
+			*commentBody = ev.Comment.Body
+		}
+	}
+	if *issueNum <= 0 {
+		return errors.New("issue number is required via --issue or issue_comment event")
+	}
+
+	client, err := newGitHubClient()
+	if err != nil {
+		return err
+	}
+	res, err := label.Run(ctx, client, label.Options{
+		Owner:             owner,
+		Repo:              repo,
+		IssueNumber:       *issueNum,
+		CommentAuthor:     *commentAuthor,
+		CommentAuthorType: authorType,
+		CommentBody:       *commentBody,
+		DefaultBranch:     *defaultBranch,
+		ExtraDeniedLabels: splitCSVOrEmpty(*extraDeniedLabels),
+		ApproverLabels:    splitCSVOrEmpty(*approverLabels),
+		RootOwnerLabels:   splitCSVOrEmpty(*rootOwnerLabels),
+		DryRun:            *dryRun,
+	})
+	if res != nil {
+		fmt.Fprintf(stdout, "#%d: authorized=%v added=%v removed=%v denied=%v unknown=%v skipped=%q\n",
+			*issueNum, res.Authorized, res.Added, res.Removed, res.Denied, res.Unknown, res.SkippedCause)
+	}
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func runHold(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("hold", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	repoFlag := fs.String("repo", os.Getenv("GITHUB_REPOSITORY"), "target owner/repo")
+	eventPath := fs.String("event-path", os.Getenv("GITHUB_EVENT_PATH"), "path to GitHub Actions event JSON")
+	prNum := fs.Int("pr", 0, "pull request number")
+	commentID := fs.Int64("comment-id", 0, "issue comment ID to fetch live (requires --pr)")
+	defaultBranch := fs.String("default-branch", label.DefaultBranch, "default branch for OWNERS lookup")
+	holdLabel := fs.String("hold-label", label.DefaultHoldLabel, "label toggled by /hold and /hold cancel")
+	maxHoldAge := fs.Duration("max-hold-age", label.DefaultMaxHoldAge, "maximum comment age accepted for /hold")
+	maxCancelAge := fs.Duration("max-cancel-age", label.DefaultMaxHoldCancelAge, "maximum comment age accepted for /hold cancel")
+	ghOutput := fs.String("github-output", "", "optional path to append GITHUB_OUTPUT lines")
+	dryRun := fs.Bool("dry-run", false, "evaluate without adding or removing the hold label")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*defaultBranch) == "" {
+		return errors.New("default-branch must not be empty")
+	}
+	if *commentID < 0 {
+		return errors.New("comment-id must be positive")
+	}
+	if *maxHoldAge <= 0 {
+		return errors.New("max-hold-age must be positive")
+	}
+	if *maxCancelAge <= 0 {
+		return errors.New("max-cancel-age must be positive")
+	}
+
+	owner, repo, err := splitRepo(*repoFlag)
+	if err != nil {
+		return err
+	}
+	ev, err := loadEventPayload(*eventPath)
+	if err != nil {
+		return err
+	}
+	eventName := strings.TrimSpace(os.Getenv("GITHUB_EVENT_NAME"))
+	if *commentID > 0 {
+		if *prNum <= 0 {
+			return errors.New("comment-id requires --pr")
+		}
+		if eventName == "issue_comment" || ev.Comment != nil {
+			return errors.New("comment-id cannot be combined with an issue_comment event payload")
+		}
+	}
+
+	var (
+		resolvedID   int64
+		author       string
+		authorType   string
+		body         string
+		rawCreatedAt string
+		rawUpdatedAt string
+	)
+	if *commentID == 0 {
+		if ev.Issue == nil {
+			return errors.New("issue_comment event payload is missing issue")
+		}
+		trimmed := strings.TrimSpace(string(ev.Issue.PullRequest))
+		if trimmed == "" || trimmed == "null" {
+			fmt.Fprintln(stdout, "Ignoring issue comment (not a pull request).")
+			return nil
+		}
+		if ev.Comment == nil {
+			return errors.New("issue_comment event payload is missing comment")
+		}
+		if ev.Action != "" && ev.Action != "created" {
+			fmt.Fprintf(stdout, "Ignoring issue_comment action %q.\n", ev.Action)
+			return nil
+		}
+		if *prNum == 0 {
+			*prNum = ev.Issue.Number
+		}
+		resolvedID = ev.Comment.ID
+		author = ev.Comment.User.Login
+		authorType = ev.Comment.User.Type
+		body = ev.Comment.Body
+		rawCreatedAt = ev.Comment.CreatedAt
+		rawUpdatedAt = ev.Comment.UpdatedAt
+	}
+
+	client, err := newGitHubClient()
+	if err != nil {
+		return err
+	}
+	if *commentID > 0 {
+		if err := verifyTargetRepo(ctx, client, owner, repo); err != nil {
+			return err
+		}
+		cm, err := client.GetIssueComment(ctx, owner, repo, *commentID)
+		if err != nil {
+			return fmt.Errorf("failed to fetch comment %d: %w", *commentID, err)
+		}
+		if !commentMatchesIssue(cm.IssueURL, owner, repo, *prNum) {
+			return fmt.Errorf("comment %d issue_url %q does not match %s/%s#%d", *commentID, cm.IssueURL, owner, repo, *prNum)
+		}
+		resolvedID = cm.ID
+		author = cm.User.Login
+		authorType = cm.User.Type
+		body = cm.Body
+		rawCreatedAt = cm.CreatedAt
+		rawUpdatedAt = cm.UpdatedAt
+	}
+	if *prNum <= 0 {
+		return errors.New("pull request number is required via --pr or issue_comment event")
+	}
+
+	var parsedCreatedAt, parsedUpdatedAt time.Time
+	if strings.TrimSpace(rawCreatedAt) != "" {
+		parsedCreatedAt, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(rawCreatedAt))
+		if err != nil {
+			return fmt.Errorf("invalid comment created_at %q: %w", rawCreatedAt, err)
+		}
+	}
+	if strings.TrimSpace(rawUpdatedAt) != "" {
+		parsedUpdatedAt, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(rawUpdatedAt))
+		if err != nil {
+			return fmt.Errorf("invalid comment updated_at %q: %w", rawUpdatedAt, err)
+		}
+	}
+
+	res, err := label.RunHold(ctx, client, label.HoldOptions{
+		Owner:             owner,
+		Repo:              repo,
+		PRNumber:          *prNum,
+		CommentID:         resolvedID,
+		CommentAuthor:     author,
+		CommentAuthorType: authorType,
+		CommentBody:       body,
+		CommentCreatedAt:  parsedCreatedAt,
+		CommentUpdatedAt:  parsedUpdatedAt,
+		MaxHoldAge:        *maxHoldAge,
+		MaxCancelAge:      *maxCancelAge,
+		DefaultBranch:     *defaultBranch,
+		HoldLabel:         *holdLabel,
+		DryRun:            *dryRun,
+	})
+	if err != nil {
+		return err
+	}
+	hasEnqueue := mergequeue.HasEnqueueCommand(body) &&
+		!strings.EqualFold(authorType, "Bot") &&
+		!strings.HasSuffix(strings.ToLower(author), "[bot]")
+	outSHA := ""
+	outConcKey := ""
+	if res.Reconcile && res.HeadSHA != "" {
+		outSHA = res.HeadSHA
+		outConcKey = strings.ToLower(repo) + "-" + strings.ToLower(res.HeadSHA)
+	}
+	fmt.Fprintf(stdout, "PR #%d: action=%q authorized=%v changed=%v reconcile=%v head_sha=%q has_enqueue=%v skipped=%q\n",
+		*prNum, res.Action, res.Authorized, res.Changed, res.Reconcile, outSHA, hasEnqueue, res.SkippedCause)
+	if *ghOutput != "" {
+		if err := writeOutputPairs(*ghOutput, stdout, [][2]string{
+			{"changed", strconv.FormatBool(res.Changed)},
+			{"reconcile", strconv.FormatBool(res.Reconcile)},
+			{"head_sha", outSHA},
+			{"concurrency_key", outConcKey},
+			{"has_enqueue", strconv.FormatBool(hasEnqueue)},
+		}); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

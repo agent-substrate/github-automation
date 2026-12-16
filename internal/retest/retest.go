@@ -38,6 +38,7 @@ var DefaultExcludedWorkflows = []string{
 	"owners-review-trigger.yaml",
 	"pr-gate.yaml",
 	"retest.yaml",
+	"label.yaml",
 }
 
 // Client is the subset of GitHub API calls used by retest and ok-to-test

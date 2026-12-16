@@ -33,7 +33,7 @@ on:
       exclude_workflows:
         description: comma-separated workflow filenames/names excluded from /retest
         type: string
-        default: automation-nudge.yaml,owners-review-trigger.yaml,pr-gate.yaml,retest.yaml
+        default: automation-nudge.yaml,owners-review-trigger.yaml,pr-gate.yaml,retest.yaml,label.yaml
 
 permissions:
   contents: read

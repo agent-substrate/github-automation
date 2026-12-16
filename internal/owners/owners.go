@@ -664,6 +664,17 @@ func (t *Tree) IsRootApprover(login string) bool {
 	return slices.Contains(t.byDir["."].Approvers, strings.ToLower(login))
 }
 
+// IsAnyApprover reports whether login appears as an approver in any OWNERS file
+func (t *Tree) IsAnyApprover(login string) bool {
+	lower := strings.ToLower(login)
+	for _, cfg := range t.byDir {
+		if slices.Contains(cfg.Approvers, lower) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsAnyMember reports whether login appears as an approver or reviewer in any OWNERS file
 func (t *Tree) IsAnyMember(login string) bool {
 	lower := strings.ToLower(login)

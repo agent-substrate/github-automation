@@ -269,18 +269,21 @@ func TestEnqueueOptionInheritanceAndValidation(t *testing.T) {
 	if !res.RunOwners || res.RunMergeQueue {
 		t.Fatalf("expected enqueue=false to run owners only and skip merge-queue, got %+v", res)
 	}
-	if resMQ, err := Resolve(cfg, "automation-runner", DispatchInput{Mode: "merge-queue", Repo: "repo-b", HeadSHA: strings.Repeat("a", 40)}); err != nil || resMQ.RunMergeQueue {
-		t.Fatalf("expected enqueue=false merge-queue dispatch to set RunMergeQueue=false, got %+v err=%v", resMQ, err)
+	if resMQ, err := Resolve(cfg, "automation-runner", DispatchInput{Mode: "merge-queue", Repo: "repo-b", HeadSHA: strings.Repeat("a", 40)}); err != nil || resMQ.RunMergeQueue || resMQ.RunHold {
+		t.Fatalf("expected enqueue=false merge-queue head_sha dispatch to set RunMergeQueue=false and RunHold=false, got %+v err=%v", resMQ, err)
 	}
-	if resSweep, err := Resolve(cfg, "automation-runner", DispatchInput{Mode: "sweep", Repo: "repo-b"}); err != nil || !resSweep.RunOwners || resSweep.RunMergeQueue {
+	if resComment, err := Resolve(cfg, "automation-runner", DispatchInput{Mode: "merge-queue", Repo: "repo-b", PR: "12", CommentID: "345"}); err != nil || !resComment.RunHold || resComment.RunOwners || resComment.RunMergeQueue {
+		t.Fatalf("expected enqueue=false comment dispatch to set RunHold=true and RunMergeQueue=false, got %+v err=%v", resComment, err)
+	}
+	if resSweep, err := Resolve(cfg, "automation-runner", DispatchInput{Mode: "sweep", Repo: "repo-b"}); err != nil || !resSweep.RunOwners || resSweep.RunMergeQueue || resSweep.RunHold {
 		t.Fatalf("expected enqueue=false sweep dispatch to run owners only, got %+v err=%v", resSweep, err)
 	}
 	var buf bytes.Buffer
 	if err := WriteGitHubOutput(&buf, res.OutputPairs()); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(buf.String(), "enqueue=false\n") || !strings.Contains(buf.String(), "run_merge_queue=false\n") {
-		t.Fatalf("expected enqueue=false and run_merge_queue=false in GITHUB_OUTPUT, got:\n%s", buf.String())
+	if !strings.Contains(buf.String(), "enqueue=false\n") || !strings.Contains(buf.String(), "run_hold=false\n") || !strings.Contains(buf.String(), "run_merge_queue=false\n") {
+		t.Fatalf("expected enqueue=false, run_hold=false, and run_merge_queue=false in GITHUB_OUTPUT, got:\n%s", buf.String())
 	}
 	if _, err := Parse([]byte(`{"default":{"branches":"main","enqueue":"no"},"enrolled":{}}`), "automation-runner"); err == nil {
 		t.Fatal("expected non-boolean enqueue to fail")

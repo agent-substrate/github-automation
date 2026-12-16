@@ -87,6 +87,7 @@ type ResolvedDispatch struct {
 	BaseRef        string
 	MergeGroupHead string
 	Config         RepoConfig
+	RunHold        bool
 	RunOwners      bool
 	RunMergeQueue  bool
 	ConcurrencyKey string
@@ -525,6 +526,7 @@ func Resolve(cfg *Config, selfRepo string, in DispatchInput) (ResolvedDispatch, 
 			if in.PR == "" || in.HeadSHA != "" {
 				return ResolvedDispatch{}, errors.New("merge-queue with comment_id requires pr without head_sha")
 			}
+			res.RunHold = true
 			res.ConcurrencyKey = repoKey + "-pr-" + in.PR
 		case in.HeadSHA != "":
 			if in.PR != "" {
@@ -569,6 +571,7 @@ func (r ResolvedDispatch) OutputPairs() [][2]string {
 		{"auto_merge", strconv.FormatBool(r.Config.AutoMerge)},
 		{"merge_method", r.Config.MergeMethod},
 		{"enqueue", strconv.FormatBool(r.Config.Enqueue)},
+		{"run_hold", strconv.FormatBool(r.RunHold)},
 		{"run_owners", strconv.FormatBool(r.RunOwners)},
 		{"run_merge_queue", strconv.FormatBool(r.RunMergeQueue)},
 		{"concurrency_key", r.ConcurrencyKey},

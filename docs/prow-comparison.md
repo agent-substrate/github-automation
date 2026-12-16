@@ -10,13 +10,14 @@ For full reference details, see [docs/using.md](using.md), [docs/owners.md](owne
 |---|---|---|
 | `/lgtm` and `/approve` | GitHub **Approve** review | One step. There is no separate `/lgtm` and `/approve` split, and no slash command for approval. |
 | `/lgtm cancel` or `/approve cancel` | Dismiss your review or submit **Request changes** | **Request changes** only withdraws your own approval. It does not veto another approver. |
-| `/hold` and `/hold cancel` | Add or remove the `DO NOT MERGE` label | Blocks `owners` and dequeues the PR from the merge queue. |
+| `/hold` and `/hold cancel` | `/hold [reason]` and `/hold cancel` (or `DO NOT MERGE` label) | Approvers only (not reviewer-only). Toggles `DO NOT MERGE`, blocks `owners`, and dequeues or reconciles the merge queue immediately. |
 | `/retest` | `/retest` | Same standalone comment line. Reruns failed, timed-out, or cancelled `pull_request` workflows on the current head commit. |
 | `/ok-to-test` | `/ok-to-test` | Same standalone comment line. Approves pending first-time fork workflow runs (`action_required`). Authors cannot run it on their own PR. |
 | `/test <job>` | GitHub Actions **Re-run failed jobs** or `/retest` | Per-job slash commands are not supported. |
 | Tide auto-merge | GitHub Merge Queue (plus `/enqueue`) | `merge-bot` attempts to enqueue once `owners` passes and the PR is not a draft or held; GitHub accepts the enqueue once DCO and required CI checks pass. Comment `/enqueue` to nudge a green PR back into the queue after a flake or sweep. |
 | `/cc`, `/assign`, `/uncc`, `/unassign` | GitHub UI (Reviewers / Assignees) | Not handled by the bot. |
-| `/kind`, `/area`, `/priority`, `/sig`, `/milestone`, `/title`, `/close`, `/reopen` | GitHub UI (Labels / Milestones / Edit) | Not handled by the bot. |
+| `/kind`, `/area`, `/priority`, `/sig` | `/label <name>` and `/remove-label <name>` | One existing repo label per line on issues and PRs (requires `label.yaml`). `ready-for-pr` is approvers-only; policy labels (`DO NOT MERGE`, `needs-dco`, `milestone-ack`, `skip-issue-check`) are denied. |
+| `/milestone`, `/title`, `/close`, `/reopen` | GitHub UI (Milestones / Edit) | Not handled by the bot. |
 | `/cherry-pick <branch>` | Manual cherry-pick PR | Include `cherry-pick of #N` (or `backport #N`) in the PR description so `pr-gate` exempts it from needing a `ready-for-pr` issue. |
 
 ## Reviews And Approvals
@@ -37,12 +38,12 @@ For full reference details, see [docs/using.md](using.md), [docs/owners.md](owne
 - **Subdirectory `OWNERS` delegation:** Approvers in a directory can approve adding or editing `OWNERS` files in their directory and subdirectories (with normal non-self review), same as Prow. Root `OWNERS`, `.github`, and everything under `.github/` always require a root `OWNERS` approver. Unlike Prow, root approvers always remain eligible on every `OWNERS` file even under `options.no_parent_owners: true`, so a subdirectory with a sole or departed approver can still be updated without admin bypass.
 - **PR-time validation:** `owners-check` validates any added or modified `OWNERS` file in the PR head before merge, so broken syntax, unsupported Prow fields, or symlinks fail the `owners` check on the PR instead of breaking the repository.
 - **Vendored `OWNERS`:** `vendor/<subdir>/...` and `node_modules/**` `OWNERS` files are ignored automatically and inherit enclosing directory ownership (`vendor/OWNERS` still applies).
-- **`reviewers` role:** Does not grant merge approval. Grants `/retest`, `/ok-to-test`, `/enqueue`, and the `release-*` cherry-pick exemption in `pr-gate`.
+- **`reviewers` role:** Does not grant merge approval, `/hold`, or `ready-for-pr`. Grants `/retest`, `/ok-to-test`, `/enqueue`, non-sensitive `/label` / `/remove-label`, and the `release-*` cherry-pick exemption in `pr-gate`.
 
 ## Slash Command Rules
 
-- Put `/retest`, `/ok-to-test`, or `/enqueue` alone on its own line (case-insensitive, no trailing arguments). Lines inside fenced code blocks, HTML comments, or `>` quotes are ignored.
-- You must be listed in any `OWNERS` file (`approvers` or `reviewers`) on the default branch (`main`) and be an org member or repository collaborator.
+- Put `/retest`, `/ok-to-test`, `/enqueue`, or `/hold cancel` alone on its own line (case-insensitive, no trailing arguments). `/hold` accepts an optional trailing reason (for example `/hold waiting on #123`), and `/label <name>` / `/remove-label <name>` take one label per line (case-insensitive match against existing repository labels). Lines inside fenced code blocks, HTML comments, or `>` quotes are ignored.
+- You must be listed in an `OWNERS` file on the default branch (`main`) and be an org member or repository collaborator (`Read` access is enough). `/hold` and `ready-for-pr` require an `OWNERS` `approver`; the other commands accept any `reviewer` or `approver`.
 
 ## Issue Gate (`pr-gate`)
 

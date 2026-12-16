@@ -174,6 +174,7 @@ func TestRunRetest(t *testing.T) {
 		{ID: 7, Name: "postsubmit", Path: ".github/workflows/pr-workflow.yaml", Event: "push", HeadBranch: "feat", HeadRepository: headRepo, Status: "completed", Conclusion: "success"},
 		{ID: 8, Name: "other-branch", Path: ".github/workflows/other.yaml", Event: "pull_request", HeadBranch: "other", HeadRepository: headRepo, Status: "completed", Conclusion: "failure"},
 		{ID: 9, Name: "cancelled-job", Path: ".github/workflows/cancelled.yaml", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "completed", Conclusion: "cancelled"},
+		{ID: 10, Name: "label", Path: ".github/workflows/label.yaml", Event: "pull_request", HeadBranch: "feat", HeadRepository: headRepo, Status: "completed", Conclusion: "failure"},
 	}
 
 	t.Run("authorized area reviewer reruns only latest failed non-bot workflows", func(t *testing.T) {

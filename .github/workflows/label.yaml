@@ -1,0 +1,103 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Reusable workflow for /label and /remove-label comment commands on issues and PRs
+# (zero secrets, GITHUB_TOKEN only). Reads comment body directly from GITHUB_EVENT_PATH
+# inside Go instead of shell interpolation.
+name: label
+on:
+  workflow_call:
+    inputs:
+      automation_repo:
+        description: repository hosting github-automation
+        type: string
+        default: agent-substrate/github-automation
+      automation_ref:
+        description: pinned commit SHA or v-prefixed version tag of github-automation to run
+        type: string
+        required: true
+      default_branch:
+        description: default branch for OWNERS authorization
+        type: string
+        default: main
+      extra_denied_labels:
+        description: comma-separated extra labels never allowed via /label (added to built-in DO NOT MERGE, needs-dco, milestone-ack, skip-issue-check)
+        type: string
+        default: ""
+      approver_labels:
+        description: comma-separated labels requiring an OWNERS approver
+        type: string
+        default: ready-for-pr
+      root_owner_labels:
+        description: comma-separated labels requiring a root OWNERS approver
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate inputs
+        id: validate
+        env:
+          AUTOMATION_REPO: ${{ inputs.automation_repo }}
+          AUTOMATION_REF: ${{ inputs.automation_ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${AUTOMATION_REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [[ "/${AUTOMATION_REPO}/" == */./* ]] || [[ "/${AUTOMATION_REPO}/" == */../* ]]; then
+            echo "invalid automation_repo: expected owner/repo" >&2
+            exit 1
+          fi
+          if [[ ! "${AUTOMATION_REF}" =~ ^([0-9a-f]{40}|v[0-9]+(\.[0-9]+)*)$ ]]; then
+            echo "invalid automation_ref: expected 40-character lowercase hex SHA or v-prefixed version tag" >&2
+            exit 1
+          fi
+          if [[ "${AUTOMATION_REF}" == v* ]]; then
+            echo "checkout_ref=refs/tags/${AUTOMATION_REF}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "checkout_ref=${AUTOMATION_REF}" >> "${GITHUB_OUTPUT}"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.automation_repo }}
+          ref: ${{ steps.validate.outputs.checkout_ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build github-automation
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w" \
+            -o "${RUNNER_TEMP}/github-automation" ./cmd/github-automation
+      - name: Run label
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ inputs.default_branch }}
+          EXTRA_DENIED_LABELS: ${{ inputs.extra_denied_labels }}
+          APPROVER_LABELS: ${{ inputs.approver_labels }}
+          ROOT_OWNER_LABELS: ${{ inputs.root_owner_labels }}
+        run: >-
+          "${RUNNER_TEMP}/github-automation" label
+          --default-branch="${DEFAULT_BRANCH}"
+          --extra-denied-labels="${EXTRA_DENIED_LABELS}"
+          --approver-labels="${APPROVER_LABELS}"
+          --root-owner-labels="${ROOT_OWNER_LABELS}"

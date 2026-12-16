@@ -52,7 +52,7 @@ on:
         type: string
         default: ""
       comment_id:
-        description: issue comment ID to fetch live for /enqueue authorization
+        description: issue comment ID to fetch live for /hold and /enqueue authorization
         type: string
         default: ""
       base_ref:
@@ -90,6 +90,7 @@ jobs:
       auto_merge: ${{ steps.validate.outputs.auto_merge }}
       merge_method: ${{ steps.validate.outputs.merge_method }}
       enqueue: ${{ steps.validate.outputs.enqueue }}
+      run_hold: ${{ steps.validate.outputs.run_hold }}
       run_owners: ${{ steps.validate.outputs.run_owners }}
       run_merge_queue: ${{ steps.validate.outputs.run_merge_queue }}
       concurrency_key: ${{ steps.validate.outputs.concurrency_key }}
@@ -198,14 +199,89 @@ jobs:
               ;;
           esac
 
-  owners-check:
+  pr-hold:
+    # omit concurrency so rapid comments on one PR cannot cancel a pending /hold
     needs: resolve
-    if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && needs.resolve.result == 'success' && needs.resolve.outputs.run_owners == 'true'
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && needs.resolve.result == 'success' && needs.resolve.outputs.run_hold == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    environment:
+      name: merge-bot
+      deployment: false
+    outputs:
+      changed: ${{ steps.hold.outputs.changed }}
+      reconcile: ${{ steps.hold.outputs.reconcile }}
+      head_sha: ${{ steps.hold.outputs.head_sha }}
+      concurrency_key: ${{ steps.hold.outputs.concurrency_key }}
+      has_enqueue: ${{ steps.hold.outputs.has_enqueue }}
+    steps:
+      - name: Download and verify github-automation
+        id: bin
+        env:
+          AUTOMATION_REPO: ${{ needs.resolve.outputs.automation_repo }}
+          BINARY_TAG: ${{ needs.resolve.outputs.binary_tag }}
+          BINARY_SHA256: ${{ needs.resolve.outputs.binary_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            >&2 echo "invalid binary_sha256"
+            exit 1
+          fi
+          dir="$(mktemp -d "${RUNNER_TEMP}/ga-bin.XXXXXX")"
+          bin="${dir}/github-automation"
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 -fsSL --retry 3 --retry-connrefused \
+            -o "${bin}" \
+            "https://github.com/${AUTOMATION_REPO}/releases/download/${BINARY_TAG}/github-automation-linux-amd64"
+          test -f "${bin}" -a ! -L "${bin}"
+          printf '%s  %s\n' "${BINARY_SHA256}" "${bin}" | sha256sum -c - >/dev/null
+          chmod 0500 "${bin}"
+          printf 'path=%s\n' "${bin}" >> "${GITHUB_OUTPUT}"
+      - name: Mint single-repo merge-bot label token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.MERGE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ needs.resolve.outputs.repo }}
+          permission-contents: read
+          permission-issues: write
+          permission-pull-requests: write
+      - name: Handle /hold command
+        id: hold
+        env:
+          BIN: ${{ steps.bin.outputs.path }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          TARGET_REPO: ${{ github.repository_owner }}/${{ needs.resolve.outputs.repo }}
+          PR: ${{ needs.resolve.outputs.pr }}
+          COMMENT_ID: ${{ needs.resolve.outputs.comment_id }}
+          DEFAULT_BRANCH: ${{ needs.resolve.outputs.default_branch }}
+        run: |
+          set -euo pipefail
+          exec "${BIN}" hold \
+            --event-path= \
+            "--repo=${TARGET_REPO}" \
+            "--pr=${PR}" \
+            "--comment-id=${COMMENT_ID}" \
+            "--default-branch=${DEFAULT_BRANCH}" \
+            "--hold-label=DO NOT MERGE" \
+            "--github-output=${GITHUB_OUTPUT}"
+
+  owners-check:
+    needs: [resolve, pr-hold]
+    if: >-
+      !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 &&
+      needs.resolve.result == 'success' &&
+      ((needs.resolve.outputs.run_owners == 'true' && needs.pr-hold.result == 'skipped') ||
+       (needs.resolve.outputs.run_hold == 'true' && needs.pr-hold.result == 'success' && needs.pr-hold.outputs.reconcile == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions: {}
     concurrency:
-      group: owners-${{ needs.resolve.outputs.concurrency_key }}
+      group: owners-${{ needs.pr-hold.outputs.concurrency_key || needs.resolve.outputs.concurrency_key }}
       cancel-in-progress: false
     environment:
       name: owners-bot
@@ -251,6 +327,7 @@ jobs:
           TARGET_REPO: ${{ github.repository_owner }}/${{ needs.resolve.outputs.repo }}
           MODE: ${{ needs.resolve.outputs.mode }}
           HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          HOLD_HEAD_SHA: ${{ needs.pr-hold.outputs.head_sha }}
           BASE_REF: ${{ needs.resolve.outputs.base_ref }}
           MG_HEAD: ${{ needs.resolve.outputs.merge_group_head }}
           BRANCHES: ${{ needs.resolve.outputs.branches }}
@@ -271,6 +348,13 @@ jobs:
             reconcile)
               exec "${BIN}" owners-check "${common[@]}" "--head-sha=${HEAD_SHA}"
               ;;
+            merge-queue)
+              if [[ ! "${HOLD_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+                >&2 echo "invalid or missing head_sha from pr-hold"
+                exit 1
+              fi
+              exec "${BIN}" owners-check "${common[@]}" "--head-sha=${HOLD_HEAD_SHA}"
+              ;;
             merge-group)
               exec "${BIN}" owners-check "${common[@]}" "--base-ref=${BASE_REF}" "--merge-group-head=${MG_HEAD}"
               ;;
@@ -284,13 +368,22 @@ jobs:
           esac
 
   merge-queue:
-    needs: [resolve, owners-check]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.run_attempt == 1 && needs.resolve.result == 'success' && needs.resolve.outputs.run_merge_queue == 'true' && needs.owners-check.result != 'cancelled' }}
+    needs: [resolve, pr-hold, owners-check]
+    if: >-
+      !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 &&
+      needs.resolve.result == 'success' &&
+      needs.resolve.outputs.run_merge_queue == 'true' &&
+      needs.owners-check.result != 'cancelled' &&
+      (needs.resolve.outputs.run_hold != 'true' ||
+       (needs.pr-hold.result == 'success' &&
+        (needs.pr-hold.outputs.reconcile == 'true' || needs.pr-hold.outputs.has_enqueue == 'true')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: {}
     concurrency:
-      group: mq-${{ needs.resolve.outputs.concurrency_key }}
+      group: mq-${{ needs.pr-hold.outputs.concurrency_key || needs.resolve.outputs.concurrency_key }}
       cancel-in-progress: false
     environment:
       name: merge-bot
@@ -337,6 +430,8 @@ jobs:
           TARGET_REPO: ${{ github.repository_owner }}/${{ needs.resolve.outputs.repo }}
           MODE: ${{ needs.resolve.outputs.mode }}
           HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          HOLD_RECONCILE: ${{ needs.pr-hold.outputs.reconcile }}
+          HOLD_HEAD_SHA: ${{ needs.pr-hold.outputs.head_sha }}
           PR: ${{ needs.resolve.outputs.pr }}
           COMMENT_ID: ${{ needs.resolve.outputs.comment_id }}
           BRANCHES: ${{ needs.resolve.outputs.branches }}
@@ -361,6 +456,13 @@ jobs:
           )
           if [[ "${MODE}" == "sweep" ]]; then
             exec "${BIN}" merge-queue "${args[@]}" --sweep-queued
+          fi
+          if [[ "${HOLD_RECONCILE}" == "true" ]]; then
+            if [[ ! "${HOLD_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+              >&2 echo "invalid or missing head_sha from pr-hold"
+              exit 1
+            fi
+            exec "${BIN}" merge-queue "${args[@]}" "--head-sha=${HOLD_HEAD_SHA}"
           fi
           if [[ -n "${COMMENT_ID}" ]]; then
             exec "${BIN}" merge-queue "${args[@]}" "--pr=${PR}" "--comment-id=${COMMENT_ID}"

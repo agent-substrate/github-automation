@@ -19,12 +19,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCLIHelpAndArgValidation(t *testing.T) {
@@ -32,7 +34,7 @@ func TestCLIHelpAndArgValidation(t *testing.T) {
 	if err := run(context.Background(), []string{"help"}, &out, &errBuf); err != nil {
 		t.Fatalf("unexpected error for help: %v", err)
 	}
-	for _, sub := range []string{"pr-gate", "retest", "owners-check", "merge-queue"} {
+	for _, sub := range []string{"pr-gate", "retest", "label", "hold", "owners-check", "merge-queue"} {
 		if !strings.Contains(out.String(), sub) {
 			t.Errorf("expected help output to mention %q", sub)
 		}
@@ -500,5 +502,194 @@ func TestOwnersCheckSynchronizeEvaluatesBeforeSHA(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(checkedSHAs, ","), "oldsha") || !strings.Contains(out.String(), "SHA oldsha: approved=true published=true") {
 		t.Fatalf("expected before SHA oldsha evaluated despite primary error, checkedSHAs=%v out=%q", checkedSHAs, out.String())
+	}
+}
+
+func TestLabelAndHoldCLI(t *testing.T) {
+	encodeFile := func(content string) []byte {
+		b, _ := json.Marshal(map[string]any{
+			"type":     "file",
+			"encoding": "base64",
+			"content":  base64.StdEncoding.EncodeToString([]byte(content)),
+		})
+		return b
+	}
+	var (
+		addedLabels   []string
+		removedLabels []string
+		headSHA       = strings.Repeat("a", 40)
+		recentTS      = time.Now().UTC().Add(-30 * time.Second).Format(time.RFC3339)
+		failDelete    bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/graphql":
+			_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"timelineItems":{"pageInfo":{"hasPreviousPage":false,"startCursor":""},"nodes":[]}}}}}`))
+		case r.URL.Path == "/repos/o/r":
+			_, _ = w.Write([]byte(`{"id":1,"name":"r","owner":{"login":"o"}}`))
+		case r.URL.Path == "/repos/o/r/git/ref/heads/main":
+			_, _ = w.Write([]byte(`{"object":{"sha":"base1"}}`))
+		case r.URL.Path == "/repos/o/r/git/trees/base1":
+			_, _ = w.Write([]byte(`{"truncated":false,"tree":[{"path":"OWNERS","type":"blob","mode":"100644"}]}`))
+		case r.URL.Path == "/repos/o/r/contents/OWNERS":
+			_, _ = w.Write(encodeFile("approvers:\n  - root\nreviewers:\n  - rev\n"))
+		case r.URL.Path == "/repos/o/r/labels":
+			_, _ = w.Write([]byte(`[{"name":"area/microVM"},{"name":"good first issue"},{"name":"ready-for-pr"},{"name":"DO NOT MERGE"},{"name":"custom-denied"}]`))
+		case r.URL.Path == "/repos/o/r/issues/10" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"number":10,"state":"open","labels":[{"name":"good first issue"}]}`))
+		case r.URL.Path == "/repos/o/r/issues/10/labels" && r.Method == http.MethodPost:
+			var body struct {
+				Labels []string `json:"labels"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			addedLabels = append(addedLabels, body.Labels...)
+			_, _ = w.Write([]byte(`[]`))
+		case r.URL.RawPath == "/repos/o/r/issues/10/labels/good%20first%20issue" || r.URL.Path == "/repos/o/r/issues/10/labels/good first issue":
+			if r.Method == http.MethodDelete {
+				if failDelete {
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte(`{"message":"denied"}`))
+					return
+				}
+				removedLabels = append(removedLabels, "good first issue")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			http.NotFound(w, r)
+		case r.URL.Path == "/repos/o/r/issues/comments/555" && r.Method == http.MethodGet:
+			fmt.Fprintf(w, `{"id":555,"issue_url":"https://api.github.com/repos/o/r/issues/11","body":"/hold waiting\n/enqueue","created_at":%q,"updated_at":%q,"user":{"login":"root","type":"User"}}`, recentTS, recentTS)
+		case r.URL.Path == "/repos/o/r/issues/comments/556" && r.Method == http.MethodGet:
+			fmt.Fprintf(w, `{"id":556,"issue_url":"https://api.github.com/repos/o/r/issues/99","body":"/hold","created_at":%q,"updated_at":%q,"user":{"login":"root","type":"User"}}`, recentTS, recentTS)
+		case r.URL.Path == "/repos/o/r/issues/comments/557" && r.Method == http.MethodGet:
+			fmt.Fprintf(w, `{"id":557,"issue_url":"https://api.github.com/repos/o/r/issues/11","body":"/hold\n/enqueue","created_at":%q,"updated_at":%q,"user":{"login":"my-bot[bot]","type":"Bot"}}`, recentTS, recentTS)
+		case r.URL.Path == "/repos/o/r/issues/comments/558" && r.Method == http.MethodGet:
+			fmt.Fprintf(w, `{"id":558,"issue_url":"https://api.github.com/repos/o/r/issues/11","body":"/hold","created_at":%q,"updated_at":%q,"user":{"login":"rev","type":"User"}}`, recentTS, recentTS)
+		case r.URL.Path == "/repos/o/r/pulls/11" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"number":11,"state":"open","head":{"sha":"` + headSHA + `"},"labels":[]}`))
+		case r.URL.Path == "/repos/o/r/issues/11/comments" && r.Method == http.MethodGet:
+			fmt.Fprintf(w, `[{"id":555,"issue_url":"https://api.github.com/repos/o/r/issues/11","body":"/hold waiting\n/enqueue","created_at":%q,"updated_at":%q,"user":{"login":"root","type":"User"}}]`, recentTS, recentTS)
+		case r.URL.Path == "/repos/o/r/issues/11/labels" && r.Method == http.MethodPost:
+			var body struct {
+				Labels []string `json:"labels"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			addedLabels = append(addedLabels, body.Labels...)
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("GITHUB_API_URL", srv.URL)
+	t.Setenv("GITHUB_GRAPHQL_URL", srv.URL+"/graphql")
+	t.Setenv("GITHUB_TOKEN", "tok")
+	t.Setenv("GITHUB_REPOSITORY", "o/r")
+
+	evPath := filepath.Join(t.TempDir(), "label.json")
+	payload := `{"action":"created","issue":{"number":10},"comment":{"body":"/label area/microvm\n/remove-label good first issue\n/label ready-for-pr\n/label DO NOT MERGE\n/label custom-denied","user":{"login":"rev","type":"User"}}}`
+	if err := os.WriteFile(evPath, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if err := run(context.Background(), []string{"label", "--event-path=" + evPath, "--extra-denied-labels=custom-denied"}, &out, &errBuf); err != nil {
+		t.Fatalf("label CLI failed: %v stderr=%s", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "added=[area/microVM]") || !strings.Contains(out.String(), "removed=[good first issue]") || !strings.Contains(out.String(), "denied=[ready-for-pr DO NOT MERGE custom-denied]") {
+		t.Fatalf("unexpected label output: %s", out.String())
+	}
+
+	// partial error on label still prints applied summary to stdout
+	failDelete = true
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"label", "--event-path=" + evPath, "--extra-denied-labels=custom-denied"}, &out, &errBuf); err == nil {
+		t.Fatal("expected partial error from label CLI")
+	}
+	if !strings.Contains(out.String(), "added=[area/microVM]") {
+		t.Fatalf("expected partial summary printed on error, got %q", out.String())
+	}
+	failDelete = false
+
+	// non-created issue_comment action ignored on both label and hold
+	editedPath := filepath.Join(t.TempDir(), "edited.json")
+	if err := os.WriteFile(editedPath, []byte(`{"action":"edited","issue":{"number":10,"pull_request":{}},"comment":{"body":"/label area/microVM\n/hold","user":{"login":"root","type":"User"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run(context.Background(), []string{"label", "--event-path=" + editedPath}, &out, &errBuf); err != nil || !strings.Contains(out.String(), "Ignoring issue_comment action") {
+		t.Fatalf("expected edited action ignored on label, out=%q err=%v", out.String(), err)
+	}
+	out.Reset()
+	if err := run(context.Background(), []string{"hold", "--event-path=" + editedPath}, &out, &errBuf); err != nil || !strings.Contains(out.String(), "Ignoring issue_comment action") {
+		t.Fatalf("expected edited action ignored on hold, out=%q err=%v", out.String(), err)
+	}
+
+	// non-PR issue comment ignored on hold
+	out.Reset()
+	if err := run(context.Background(), []string{"hold", "--event-path=" + evPath}, &out, &errBuf); err != nil || !strings.Contains(out.String(), "not a pull request") {
+		t.Fatalf("expected non-PR issue ignored on hold, out=%q err=%v", out.String(), err)
+	}
+
+	// hold via --comment-id writes reconcile + head_sha + concurrency_key + has_enqueue
+	ghOut := filepath.Join(t.TempDir(), "gh.out")
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"hold", "--event-path=", "--pr=11", "--comment-id=555", "--github-output=" + ghOut}, &out, &errBuf); err != nil {
+		t.Fatalf("hold CLI failed: %v stderr=%s", err, errBuf.String())
+	}
+	ghOutBytes, err := os.ReadFile(ghOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotOut := string(ghOutBytes)
+	if !strings.Contains(gotOut, "changed=true\n") ||
+		!strings.Contains(gotOut, "reconcile=true\n") ||
+		!strings.Contains(gotOut, "head_sha="+headSHA+"\n") ||
+		!strings.Contains(gotOut, "concurrency_key=r-"+headSHA+"\n") ||
+		!strings.Contains(gotOut, "has_enqueue=true\n") {
+		t.Fatalf("unexpected hold GITHUB_OUTPUT:\n%s", gotOut)
+	}
+	if !strings.Contains(strings.Join(addedLabels, ","), "DO NOT MERGE") {
+		t.Fatalf("expected DO NOT MERGE added, got addedLabels=%v removedLabels=%v", addedLabels, removedLabels)
+	}
+
+	// mismatched issue_url fails closed
+	if err := run(context.Background(), []string{"hold", "--event-path=", "--pr=11", "--comment-id=556"}, &out, &errBuf); err == nil {
+		t.Fatal("expected mismatched comment issue_url to fail")
+	}
+
+	// combined --comment-id and issue_comment event payload fails closed
+	if err := run(context.Background(), []string{"hold", "--event-path=" + evPath, "--pr=11", "--comment-id=555"}, &out, &errBuf); err == nil {
+		t.Fatal("expected combined --comment-id and event payload to fail")
+	}
+
+	// invalid --max-hold-age and --max-cancel-age fail
+	if err := run(context.Background(), []string{"hold", "--event-path=", "--pr=11", "--comment-id=555", "--max-hold-age=0s"}, &out, &errBuf); err == nil {
+		t.Fatal("expected zero --max-hold-age to fail")
+	}
+	if err := run(context.Background(), []string{"hold", "--event-path=", "--pr=11", "--comment-id=555", "--max-cancel-age=0s"}, &out, &errBuf); err == nil {
+		t.Fatal("expected zero --max-cancel-age to fail")
+	}
+
+	// bot comment yields has_enqueue=false and reconcile=false
+	ghOutBot := filepath.Join(t.TempDir(), "gh-bot.out")
+	if err := run(context.Background(), []string{"hold", "--event-path=", "--pr=11", "--comment-id=557", "--github-output=" + ghOutBot}, &out, &errBuf); err != nil {
+		t.Fatalf("bot hold CLI error: %v", err)
+	}
+	botBytes, _ := os.ReadFile(ghOutBot)
+	if !strings.Contains(string(botBytes), "reconcile=false\n") || !strings.Contains(string(botBytes), "has_enqueue=false\n") || !strings.Contains(string(botBytes), "concurrency_key=\n") {
+		t.Fatalf("unexpected bot hold output:\n%s", string(botBytes))
+	}
+
+	// reviewer-only hold yields reconcile=false and empty head_sha / concurrency_key
+	ghOutRev := filepath.Join(t.TempDir(), "gh-rev.out")
+	if err := run(context.Background(), []string{"hold", "--event-path=", "--pr=11", "--comment-id=558", "--github-output=" + ghOutRev}, &out, &errBuf); err != nil {
+		t.Fatalf("reviewer hold CLI error: %v", err)
+	}
+	revBytes, _ := os.ReadFile(ghOutRev)
+	if !strings.Contains(string(revBytes), "reconcile=false\n") || !strings.Contains(string(revBytes), "head_sha=\n") || !strings.Contains(string(revBytes), "concurrency_key=\n") {
+		t.Fatalf("unexpected reviewer hold output:\n%s", string(revBytes))
 	}
 }

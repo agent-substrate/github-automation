@@ -306,6 +306,18 @@ func TestTreeApproversForPath(t *testing.T) {
 	if tree.IsRootApprover("netowner") {
 		t.Error("expected netowner not to be root approver")
 	}
+	if !tree.IsAnyApprover("ROOTA") {
+		t.Error("expected ROOTA to match IsAnyApprover")
+	}
+	if !tree.IsAnyApprover("NETOWNER") {
+		t.Error("expected NETOWNER to match IsAnyApprover")
+	}
+	if tree.IsAnyApprover("netrev") {
+		t.Error("expected reviewer-only netrev not to match IsAnyApprover")
+	}
+	if tree.IsAnyApprover("outsider") {
+		t.Error("expected outsider not to match IsAnyApprover")
+	}
 	if !tree.IsAnyMember("netrev") {
 		t.Error("expected netrev to be recognized as member")
 	}
