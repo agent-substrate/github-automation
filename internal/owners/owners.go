@@ -49,7 +49,11 @@ type Options struct {
 	NoParentOwners bool
 }
 
-const maxOwnersFileBytes = 1 << 20 // 1 MiB
+const (
+	maxOwnersFileBytes = 1 << 20 // 1 MiB
+	// cap cumulative raw blob bytes per GraphQL batch so worst-case 6x JSON escaping stays below github's 20 MiB response limit
+	maxGraphQLBatchBytes = 2 << 20 // 2 MiB
+)
 
 // GitHub usernames are 1-39 chars, alphanumeric or single hyphens, no leading/trailing hyphen.
 // We also allow underscores for enterprise-managed user handles, while rejecting
@@ -503,12 +507,13 @@ func normalizeHandles(field string, raw []string) ([]string, error) {
 	return out, nil
 }
 
-// Tree holds all parsed OWNERS files for a repository snapshot
 type unloadedOwnerFile struct {
 	path string
 	sha  string
+	size int64
 }
 
+// Tree holds all parsed OWNERS files for a repository snapshot
 type Tree struct {
 	// byDir maps cleaned posix directory ("." for root) to parsed OWNERS config.
 	byDir map[string]Config
@@ -721,9 +726,14 @@ type FileReader interface {
 	GetFileRaw(ctx context.Context, owner, repo, ref, filePath string) ([]byte, error)
 }
 
-// BlobBatchReader optionally fetches multiple git blobs by immutable blob SHA in one GraphQL call.
+// BlobBatchReader optionally fetches multiple git blobs by immutable blob SHA in batched GraphQL queries.
 type BlobBatchReader interface {
 	GetBlobsBySHA(ctx context.Context, owner, repo string, shas []string) (map[string]gh.BlobObject, error)
+}
+
+// BlobFileReader optionally caches raw file reads by immutable blob SHA across commits.
+type BlobFileReader interface {
+	GetFileRawByBlob(ctx context.Context, owner, repo, ref, filePath, blobSHA string) ([]byte, error)
 }
 
 // MemberLookupResult reports the outcome of LookupAnyMember.
@@ -741,8 +751,9 @@ type MemberLookupResult struct {
 // fetched remotely from the recorded (owner, repo, baseSHA) via r (shallowest first,
 // capped at MaxPeerOwnersFiles) without re-listing the git tree, stopping on the first
 // match. When r also implements BlobBatchReader and tree entries carry blob SHAs,
-// siblings are fetched in GraphQL batches of up to gh.MaxGraphQLBlobBatch blobs (falling
-// back to GetFileRaw for truncated/null-text blobs or entries without a SHA). On
+// siblings are fetched in GraphQL batches bounded by gh.MaxGraphQLBlobBatch and
+// maxGraphQLBatchBytes (falling back to GetFileRaw for truncated, null-text,
+// byte-size-mismatched, or SHA-less entries; using BlobFileReader when available). On
 // truncated git trees or past MaxPeerOwnersFiles, lookup fails closed to already-checked
 // files and sets Truncated or Capped on the returned result. Unrelated sibling OWNERS
 // files with invalid syntax or binary content are skipped so they grant no membership
@@ -806,30 +817,52 @@ func (t *Tree) LookupAnyMember(ctx context.Context, r FileReader, logins []strin
 		return false
 	}
 
+	var blobFileReader BlobFileReader
+	if bfr, ok := r.(BlobFileReader); ok {
+		blobFileReader = bfr
+	}
+	readRaw := func(f unloadedOwnerFile) ([]byte, error) {
+		if blobFileReader != nil && f.sha != "" {
+			return blobFileReader.GetFileRawByBlob(ctx, t.owner, t.repo, t.baseSHA, f.path, f.sha)
+		}
+		return r.GetFileRaw(ctx, t.owner, t.repo, t.baseSHA, f.path)
+	}
+
 	checkedSHAs := make(map[string]struct{})
 	if br, ok := r.(BlobBatchReader); ok {
-		for start := 0; start < len(targets); start += gh.MaxGraphQLBlobBatch {
-			end := start + gh.MaxGraphQLBlobBatch
-			if end > len(targets) {
-				end = len(targets)
+		for start := 0; start < len(targets); {
+			var (
+				batchSHAs  []string
+				batchBytes int64
+				end        = start
+			)
+			batchSeen := make(map[string]struct{})
+			for end < len(targets) {
+				f := targets[end]
+				if f.sha != "" {
+					_, alreadyChecked := checkedSHAs[f.sha]
+					_, dupInBatch := batchSeen[f.sha]
+					if !alreadyChecked && !dupInBatch {
+						// Charge missing/zero sizes conservatively so omitted tree sizes cannot pack past the 20 MiB response limit.
+						size := f.size
+						if size <= 0 {
+							size = maxOwnersFileBytes
+						}
+						if len(batchSHAs) >= gh.MaxGraphQLBlobBatch || (len(batchSHAs) > 0 && batchBytes+size > maxGraphQLBatchBytes) {
+							break
+						}
+						batchSeen[f.sha] = struct{}{}
+						batchSHAs = append(batchSHAs, f.sha)
+						batchBytes += size
+					}
+				}
+				end++
+				if len(batchSHAs) == 0 && end-start >= gh.MaxGraphQLBlobBatch {
+					break
+				}
 			}
 			chunk := targets[start:end]
-
-			var batchSHAs []string
-			batchSeen := make(map[string]struct{}, len(chunk))
-			for _, f := range chunk {
-				if f.sha == "" {
-					continue
-				}
-				if _, alreadyChecked := checkedSHAs[f.sha]; alreadyChecked {
-					continue
-				}
-				if _, dup := batchSeen[f.sha]; dup {
-					continue
-				}
-				batchSeen[f.sha] = struct{}{}
-				batchSHAs = append(batchSHAs, f.sha)
-			}
+			start = end
 
 			var blobs map[string]gh.BlobObject
 			if len(batchSHAs) > 0 {
@@ -853,14 +886,14 @@ func (t *Tree) LookupAnyMember(ctx context.Context, r FileReader, logins []strin
 					if blob.ByteSize > maxOwnersFileBytes || blob.IsBinary {
 						continue
 					}
-					if blob.HasText && !blob.IsTruncated {
+					if blob.HasText && !blob.IsTruncated && int64(len(blob.Text)) == blob.ByteSize {
 						if matchesAny([]byte(blob.Text)) {
 							return MemberLookupResult{Matched: true}, nil
 						}
 						continue
 					}
 				}
-				data, err := r.GetFileRaw(ctx, t.owner, t.repo, t.baseSHA, f.path)
+				data, err := readRaw(f)
 				if err != nil {
 					return MemberLookupResult{}, fmt.Errorf("failed to read %q at %s: %w", f.path, t.baseSHA, err)
 				}
@@ -877,7 +910,7 @@ func (t *Tree) LookupAnyMember(ctx context.Context, r FileReader, logins []strin
 				}
 				checkedSHAs[f.sha] = struct{}{}
 			}
-			data, err := r.GetFileRaw(ctx, t.owner, t.repo, t.baseSHA, f.path)
+			data, err := readRaw(f)
 			if err != nil {
 				return MemberLookupResult{}, fmt.Errorf("failed to read %q at %s: %w", f.path, t.baseSHA, err)
 			}
@@ -985,7 +1018,7 @@ func LoadFromSHA(ctx context.Context, r RepoReader, owner, repo, sha string, cha
 			candidateSet[c] = struct{}{}
 		}
 		ownersInTree := make(map[string]struct{}, len(candidates))
-		unloadedInTree := make(map[string]string)
+		unloadedInTree := make(map[string]unloadedOwnerFile)
 		for _, entry := range entries {
 			if entry.Type == "tree" {
 				continue
@@ -998,8 +1031,8 @@ func LoadFromSHA(ctx context.Context, r RepoReader, owner, repo, sha string, cha
 			}
 			approx := strings.TrimLeft(path.Clean(entry.Path), "/")
 			if _, needed := candidateSet[approx]; !needed {
-				if clean, err := CleanPath(entry.Path); err == nil && !isIgnoredOwnersDir(path.Dir(clean)) && entry.Mode == "100644" && entry.Size <= maxOwnersFileBytes {
-					unloadedInTree[clean] = entry.SHA
+				if clean, err := CleanPath(entry.Path); err == nil && !isIgnoredOwnersDir(path.Dir(clean)) && entry.Mode == "100644" && entry.Size >= 0 && entry.Size <= maxOwnersFileBytes {
+					unloadedInTree[clean] = unloadedOwnerFile{path: clean, sha: entry.SHA, size: entry.Size}
 				}
 				continue
 			}
@@ -1019,8 +1052,8 @@ func LoadFromSHA(ctx context.Context, r RepoReader, owner, repo, sha string, cha
 		}
 		if len(unloadedInTree) > 0 {
 			unloadedOwners = make([]unloadedOwnerFile, 0, len(unloadedInTree))
-			for p, blobSHA := range unloadedInTree {
-				unloadedOwners = append(unloadedOwners, unloadedOwnerFile{path: p, sha: blobSHA})
+			for _, f := range unloadedInTree {
+				unloadedOwners = append(unloadedOwners, f)
 			}
 			// check shallower OWNERS files first so common area files match before deep leaves
 			slices.SortFunc(unloadedOwners, func(a, b unloadedOwnerFile) int {

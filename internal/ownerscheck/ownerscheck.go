@@ -736,8 +736,20 @@ func (c *readCacheClient) ListTreeNonRecursive(ctx context.Context, owner, repo,
 	return c.reads.ListTreeNonRecursive(ctx, c.Client, owner, repo, treeSHA)
 }
 
+var (
+	_ owners.BlobBatchReader = (*gh.Client)(nil)
+	_ owners.BlobBatchReader = (*readCacheBlobClient)(nil)
+	_ owners.BlobFileReader  = (*readCacheClient)(nil)
+	_ owners.BlobBatchReader = (*sweepCacheBlobClient)(nil)
+	_ owners.BlobFileReader  = (*sweepCacheClient)(nil)
+)
+
 func (c *readCacheClient) GetFileRaw(ctx context.Context, owner, repo, ref, filePath string) ([]byte, error) {
 	return c.reads.GetFileRaw(ctx, c.Client, owner, repo, ref, filePath)
+}
+
+func (c *readCacheClient) GetFileRawByBlob(ctx context.Context, owner, repo, ref, filePath, blobSHA string) ([]byte, error) {
+	return c.reads.GetFileRawByBlob(ctx, c.Client, owner, repo, ref, filePath, blobSHA)
 }
 
 func sweepMergeGroups(ctx context.Context, client Client, reads *owners.ReadCache, opts Options, now func() time.Time) ([]*Result, bool, error) {
@@ -895,9 +907,10 @@ func mergeGroupNeedsBackfill(ctx context.Context, client Client, opts Options, c
 }
 
 type flightCall[T any] struct {
-	done chan struct{}
-	val  T
-	err  error
+	done           chan struct{}
+	val            T
+	err            error
+	leaderCanceled bool
 }
 
 type flightCache[T any] struct {
@@ -914,57 +927,67 @@ func newFlightCache[T any]() *flightCache[T] {
 }
 
 func (fc *flightCache[T]) do(ctx context.Context, key string, fn func() (T, error), clone func(T) T) (T, error) {
-	fc.mu.Lock()
-	if v, ok := fc.values[key]; ok {
-		fc.mu.Unlock()
-		return clone(v), nil
-	}
-	if call, ok := fc.flight[key]; ok {
-		fc.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			var zero T
-			return zero, ctx.Err()
-		case <-call.done:
-			if call.err != nil {
-				var zero T
-				return zero, call.err
-			}
-			return clone(call.val), nil
-		}
-	}
-	call := &flightCall[T]{done: make(chan struct{})}
-	fc.flight[key] = call
-	fc.mu.Unlock()
-
-	var (
-		val       T
-		err       error
-		completed bool
-	)
-	defer func() {
-		if !completed {
-			call.err = errFlightPanicked
-		}
+	for {
 		fc.mu.Lock()
-		delete(fc.flight, key)
-		if completed && err == nil {
-			fc.values[key] = clone(val)
+		if v, ok := fc.values[key]; ok {
+			fc.mu.Unlock()
+			return clone(v), nil
 		}
+		if call, ok := fc.flight[key]; ok {
+			fc.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				var zero T
+				return zero, ctx.Err()
+			case <-call.done:
+				if call.err != nil {
+					if call.leaderCanceled {
+						if ctx.Err() == nil {
+							continue
+						}
+						var zero T
+						return zero, ctx.Err()
+					}
+					var zero T
+					return zero, call.err
+				}
+				return clone(call.val), nil
+			}
+		}
+		call := &flightCall[T]{done: make(chan struct{})}
+		fc.flight[key] = call
 		fc.mu.Unlock()
-		close(call.done)
-	}()
 
-	val, err = fn()
-	call.val = val
-	call.err = err
-	completed = true
+		var (
+			val       T
+			err       error
+			completed bool
+		)
+		defer func() {
+			if !completed {
+				call.err = errFlightPanicked
+			}
+			fc.mu.Lock()
+			delete(fc.flight, key)
+			if completed && err == nil {
+				fc.values[key] = clone(val)
+			}
+			fc.mu.Unlock()
+			close(call.done)
+		}()
 
-	if err != nil {
-		var zero T
-		return zero, err
+		val, err = fn()
+		call.val = val
+		call.err = err
+		call.leaderCanceled = err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err())
+		completed = true
+
+		if err != nil {
+			var zero T
+			return zero, err
+		}
+		return clone(val), nil
 	}
-	return clone(val), nil
 }
 
 // sweepCacheClient memoizes base-branch head SHAs, active merge-queue refs, and immutable git tree/file reads
@@ -1031,6 +1054,10 @@ func (c *sweepCacheClient) ListTreeNonRecursive(ctx context.Context, owner, repo
 
 func (c *sweepCacheClient) GetFileRaw(ctx context.Context, owner, repo, ref, filePath string) ([]byte, error) {
 	return c.reads.GetFileRaw(ctx, c.Client, owner, repo, ref, filePath)
+}
+
+func (c *sweepCacheClient) GetFileRawByBlob(ctx context.Context, owner, repo, ref, filePath, blobSHA string) ([]byte, error) {
+	return c.reads.GetFileRawByBlob(ctx, c.Client, owner, repo, ref, filePath, blobSHA)
 }
 
 func runFromPR(ctx context.Context, client Client, opts Options, markInProgress func(string) error) (*Result, error) {
@@ -1775,8 +1802,13 @@ func evaluateReviews(reviews []gh.Review, headSHA string, prAuthorID int64, last
 			continue
 		}
 		if !isHumanUser(rev.User) {
-			reason := "bot reviews are not counted"
-			if !isBotUser(rev.User) {
+			var reason string
+			switch {
+			case isBotUser(rev.User):
+				reason = "bot reviews are not counted"
+			case rev.User.Login == "":
+				reason = "reviewer login is empty"
+			default:
 				reason = fmt.Sprintf("non-user reviews (%q) are not counted", rev.User.Type)
 			}
 			skipped = append(skipped, SkippedReview{

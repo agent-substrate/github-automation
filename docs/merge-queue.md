@@ -6,8 +6,8 @@
 
 - `owners_app_id` (`--owners-app-id`) is required and must be positive. Only the latest Check Run matching `check_name` (default `owners`) from that numeric GitHub App ID is trusted.
 - Only open pull requests whose base branch matches `branches` (comma-separated `path.Match` patterns with optional `!` exclusions, defaulting to `main`) are reconciled.
-- Before taking action (enqueuing, dequeuing, or disabling armed auto-merge), `merge-queue` also runs live `OWNERS` evaluation (`ownerscheck.EvaluatePR`) against the pull request. When a pull request is not queued, does not have armed `auto_merge`, and `owners` is not `completed`/`success`, `merge-queue` returns `noop` without running `EvaluatePR`.
-- If `dequeue` (`--dequeue`) is true, the pull request is a draft, or the pull request has `hold_label` (default `DO NOT MERGE`), it is dequeued (and auto-merge is disabled when `auto_merge` is true).
+- If `dequeue` (`--dequeue`) is true, the pull request is a draft, or the pull request has `hold_label` (default `DO NOT MERGE`), `merge-queue` dequeues it (and disables auto-merge when `auto_merge` is true) without running live `OWNERS` evaluation.
+- Otherwise, before enqueuing, dequeuing, or disabling armed auto-merge, `merge-queue` checks the `owners` Check Run and runs live `OWNERS` evaluation (`ownerscheck.EvaluatePR`) against the pull request. When a pull request is not queued, has no armed `auto_merge` to disable (either `auto_merge` is false or the pull request has no armed `auto_merge`), and `owners` is not `completed`/`success`, `merge-queue` returns `noop` without running `EvaluatePR`.
 - When `owners` is actively evaluating (`ownerscheck.IsEvaluatingCheckRun`) on a queued or auto-merge-armed pull request:
   - If live `OWNERS` evaluation reports an error, `merge-queue` records the error and skips without enqueuing or dequeuing.
   - If live evaluation reports held or unapproved, `merge-queue` dequeues (or disables auto-merge) immediately.

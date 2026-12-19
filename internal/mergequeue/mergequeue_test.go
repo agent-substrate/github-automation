@@ -16,6 +16,7 @@ package mergequeue
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"testing"
@@ -944,5 +945,63 @@ func TestMergeQueueSync(t *testing.T) {
 		if fcSweep.listTreeCalls != 1 || fcSweep.getFileCalls != 3 {
 			t.Fatalf("expected cached sweep reads (1 ListTree, 3 GetFileRaw), got listTreeCalls=%d getFileCalls=%d", fcSweep.listTreeCalls, fcSweep.getFileCalls)
 		}
+
+		// When the underlying client implements BlobBatchReader, merge-queue wires it through ReadCache.
+		fcSweep.listTreeCalls = 0
+		fcSweep.getFileCalls = 0
+		bcSweep := newBatchBlobFakeClient(fcSweep)
+		acts, err = Run(context.Background(), bcSweep, Options{Owner: "o", Repo: "r", OwnersAppID: ownersApp.ID, Branches: []string{"main"}, SweepQueued: true})
+		if err != nil || len(acts) != 2 || len(fcSweep.dequeued) != 0 {
+			t.Fatalf("expected batched sweep queued PRs to stay queued, acts=%+v dequeued=%v err=%v", acts, fcSweep.dequeued, err)
+		}
+		if bcSweep.blobBatchCalls != 1 || fcSweep.listTreeCalls != 1 || fcSweep.getFileCalls != 2 {
+			t.Fatalf("expected 1 GetBlobsBySHA, 1 ListTree, and 2 ancestor GetFileRaw calls (0 sibling REST reads), got batch=%d tree=%d file=%d", bcSweep.blobBatchCalls, fcSweep.listTreeCalls, fcSweep.getFileCalls)
+		}
 	})
+}
+
+type batchBlobFakeClient struct {
+	*fakeClient
+	blobBatchCalls int
+	blobsBySHA     map[string]gh.BlobObject
+}
+
+func newBatchBlobFakeClient(fc *fakeClient) *batchBlobFakeClient {
+	return &batchBlobFakeClient{
+		fakeClient: fc,
+		blobsBySHA: make(map[string]gh.BlobObject),
+	}
+}
+
+func (b *batchBlobFakeClient) ListTree(ctx context.Context, owner, repo, sha string) ([]gh.TreeEntry, bool, error) {
+	entries, truncated, err := b.fakeClient.ListTree(ctx, owner, repo, sha)
+	if err != nil {
+		return nil, false, err
+	}
+	m := b.owners[sha]
+	for i := range entries {
+		if data, ok := m[entries[i].Path]; ok {
+			sum := sha256.Sum256(data)
+			blobSHA := fmt.Sprintf("%x", sum[:20])
+			entries[i].SHA = blobSHA
+			entries[i].Size = int64(len(data))
+			b.blobsBySHA[blobSHA] = gh.BlobObject{
+				ByteSize: int64(len(data)),
+				Text:     string(data),
+				HasText:  true,
+			}
+		}
+	}
+	return entries, truncated, nil
+}
+
+func (b *batchBlobFakeClient) GetBlobsBySHA(_ context.Context, _, _ string, shas []string) (map[string]gh.BlobObject, error) {
+	b.blobBatchCalls++
+	out := make(map[string]gh.BlobObject, len(shas))
+	for _, s := range shas {
+		if blob, ok := b.blobsBySHA[s]; ok {
+			out[s] = blob
+		}
+	}
+	return out, nil
 }

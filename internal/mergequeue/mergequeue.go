@@ -540,8 +540,17 @@ func (c *readCacheClient) ListTreeNonRecursive(ctx context.Context, owner, repo,
 	return c.reads.ListTreeNonRecursive(ctx, c.Client, owner, repo, treeSHA)
 }
 
+var (
+	_ owners.BlobBatchReader = (*readCacheBlobClient)(nil)
+	_ owners.BlobFileReader  = (*readCacheClient)(nil)
+)
+
 func (c *readCacheClient) GetFileRaw(ctx context.Context, owner, repo, ref, filePath string) ([]byte, error) {
 	return c.reads.GetFileRaw(ctx, c.Client, owner, repo, ref, filePath)
+}
+
+func (c *readCacheClient) GetFileRawByBlob(ctx context.Context, owner, repo, ref, filePath, blobSHA string) ([]byte, error) {
+	return c.reads.GetFileRawByBlob(ctx, c.Client, owner, repo, ref, filePath, blobSHA)
 }
 
 type checkState int

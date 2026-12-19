@@ -53,9 +53,10 @@ type blobCacheKey struct {
 }
 
 type flightCall[V any] struct {
-	done chan struct{}
-	val  V
-	err  error
+	done           chan struct{}
+	val            V
+	err            error
+	leaderCanceled bool
 }
 
 var errCacheFlightPanicked = errors.New("cached read panicked")
@@ -74,57 +75,67 @@ func newFlightMap[K comparable, V any]() *flightMap[K, V] {
 }
 
 func (fm *flightMap[K, V]) do(ctx context.Context, key K, fn func() (V, error), clone func(V) V) (V, error) {
-	fm.mu.Lock()
-	if v, ok := fm.values[key]; ok {
-		fm.mu.Unlock()
-		return clone(v), nil
-	}
-	if call, ok := fm.flight[key]; ok {
-		fm.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			var zero V
-			return zero, ctx.Err()
-		case <-call.done:
-			if call.err != nil {
-				var zero V
-				return zero, call.err
-			}
-			return clone(call.val), nil
-		}
-	}
-	call := &flightCall[V]{done: make(chan struct{})}
-	fm.flight[key] = call
-	fm.mu.Unlock()
-
-	var (
-		val       V
-		err       error
-		completed bool
-	)
-	defer func() {
-		if !completed {
-			call.err = errCacheFlightPanicked
-		}
+	for {
 		fm.mu.Lock()
-		delete(fm.flight, key)
-		if completed && err == nil {
-			fm.values[key] = clone(val)
+		if v, ok := fm.values[key]; ok {
+			fm.mu.Unlock()
+			return clone(v), nil
 		}
+		if call, ok := fm.flight[key]; ok {
+			fm.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				var zero V
+				return zero, ctx.Err()
+			case <-call.done:
+				if call.err != nil {
+					if call.leaderCanceled {
+						if ctx.Err() == nil {
+							continue
+						}
+						var zero V
+						return zero, ctx.Err()
+					}
+					var zero V
+					return zero, call.err
+				}
+				return clone(call.val), nil
+			}
+		}
+		call := &flightCall[V]{done: make(chan struct{})}
+		fm.flight[key] = call
 		fm.mu.Unlock()
-		close(call.done)
-	}()
 
-	val, err = fn()
-	call.val = val
-	call.err = err
-	completed = true
+		var (
+			val       V
+			err       error
+			completed bool
+		)
+		defer func() {
+			if !completed {
+				call.err = errCacheFlightPanicked
+			}
+			fm.mu.Lock()
+			delete(fm.flight, key)
+			if completed && err == nil {
+				fm.values[key] = clone(val)
+			}
+			fm.mu.Unlock()
+			close(call.done)
+		}()
 
-	if err != nil {
-		var zero V
-		return zero, err
+		val, err = fn()
+		call.val = val
+		call.err = err
+		call.leaderCanceled = err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err())
+		completed = true
+
+		if err != nil {
+			var zero V
+			return zero, err
+		}
+		return clone(val), nil
 	}
-	return clone(val), nil
 }
 
 // ReadCache memoizes immutable SHA-addressed git tree, raw file, and blob reads
@@ -136,6 +147,7 @@ type ReadCache struct {
 	trees      *flightMap[treeCacheKey, cachedTree]
 	nonRec     *flightMap[treeCacheKey, cachedTree]
 	files      *flightMap[fileCacheKey, []byte]
+	blobRaw    *flightMap[blobCacheKey, []byte]
 	blobMu     sync.Mutex
 	blobValues map[blobCacheKey]gh.BlobObject
 	blobFlight map[blobCacheKey]*flightCall[gh.BlobObject]
@@ -147,6 +159,7 @@ func NewReadCache() *ReadCache {
 		trees:      newFlightMap[treeCacheKey, cachedTree](),
 		nonRec:     newFlightMap[treeCacheKey, cachedTree](),
 		files:      newFlightMap[fileCacheKey, []byte](),
+		blobRaw:    newFlightMap[blobCacheKey, []byte](),
 		blobValues: make(map[blobCacheKey]gh.BlobObject),
 		blobFlight: make(map[blobCacheKey]*flightCall[gh.BlobObject]),
 	}
@@ -177,6 +190,17 @@ func (c *ReadCache) GetFileRaw(ctx context.Context, r FileReader, owner, repo, r
 	}, slices.Clone[[]byte])
 }
 
+// GetFileRawByBlob caches raw file reads keyed by immutable blob SHA when blobSHA is non-empty,
+// so identical blobs across different parent commits reuse one GetFileRaw call.
+func (c *ReadCache) GetFileRawByBlob(ctx context.Context, r FileReader, owner, repo, ref, filePath, blobSHA string) ([]byte, error) {
+	if blobSHA == "" {
+		return c.GetFileRaw(ctx, r, owner, repo, ref, filePath)
+	}
+	return c.blobRaw.do(ctx, blobCacheKey{owner: owner, repo: repo, sha: blobSHA}, func() ([]byte, error) {
+		return r.GetFileRaw(ctx, owner, repo, ref, filePath)
+	}, slices.Clone[[]byte])
+}
+
 // GetBlobsBySHA caches git blob reads keyed by immutable blob SHA across concurrent callers,
 // batching only uncached, non-in-flight SHAs into r.GetBlobsBySHA.
 func (c *ReadCache) GetBlobsBySHA(ctx context.Context, r BlobBatchReader, owner, repo string, shas []string) (map[string]gh.BlobObject, error) {
@@ -197,92 +221,109 @@ func (c *ReadCache) GetBlobsBySHA(ctx context.Context, r BlobBatchReader, owner,
 	}
 
 	out := make(map[string]gh.BlobObject, len(unique))
-	var (
-		toFetch    []string
-		ownedCalls map[string]*flightCall[gh.BlobObject]
-		waitCalls  map[string]*flightCall[gh.BlobObject]
-	)
-
-	c.blobMu.Lock()
-	for _, sha := range unique {
-		key := blobCacheKey{owner: owner, repo: repo, sha: sha}
-		if blob, ok := c.blobValues[key]; ok {
-			out[sha] = blob
-			continue
-		}
-		if call, ok := c.blobFlight[key]; ok {
-			if waitCalls == nil {
-				waitCalls = make(map[string]*flightCall[gh.BlobObject])
-			}
-			waitCalls[sha] = call
-			continue
-		}
-		call := &flightCall[gh.BlobObject]{done: make(chan struct{})}
-		c.blobFlight[key] = call
-		toFetch = append(toFetch, sha)
-		if ownedCalls == nil {
-			ownedCalls = make(map[string]*flightCall[gh.BlobObject])
-		}
-		ownedCalls[sha] = call
-	}
-	c.blobMu.Unlock()
-
-	if len(toFetch) > 0 {
+	for remaining := unique; len(remaining) > 0; {
 		var (
-			fetched   map[string]gh.BlobObject
-			fetchErr  error
-			completed bool
+			toFetch    []string
+			ownedCalls map[string]*flightCall[gh.BlobObject]
+			waitOrder  []string
+			waitCalls  map[string]*flightCall[gh.BlobObject]
 		)
-		func() {
-			defer func() {
-				c.blobMu.Lock()
-				for _, sha := range toFetch {
-					key := blobCacheKey{owner: owner, repo: repo, sha: sha}
-					call := ownedCalls[sha]
-					delete(c.blobFlight, key)
-					switch {
-					case !completed:
-						call.err = errCacheFlightPanicked
-					case fetchErr != nil:
-						call.err = fetchErr
-					default:
-						blob, ok := fetched[sha]
-						if !ok {
-							call.err = fmt.Errorf("missing blob %q in batch response for %s/%s", sha, owner, repo)
-						} else {
-							call.val = blob
-							c.blobValues[key] = blob
-						}
-					}
-					close(call.done)
-				}
-				c.blobMu.Unlock()
-			}()
-			fetched, fetchErr = r.GetBlobsBySHA(ctx, owner, repo, toFetch)
-			completed = true
-		}()
-		if fetchErr != nil {
-			return nil, fetchErr
-		}
-		for _, sha := range toFetch {
-			call := ownedCalls[sha]
-			if call.err != nil {
-				return nil, call.err
-			}
-			out[sha] = call.val
-		}
-	}
 
-	for sha, call := range waitCalls {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-call.done:
-			if call.err != nil {
-				return nil, call.err
+		c.blobMu.Lock()
+		for _, sha := range remaining {
+			key := blobCacheKey{owner: owner, repo: repo, sha: sha}
+			if blob, ok := c.blobValues[key]; ok {
+				out[sha] = blob
+				continue
 			}
-			out[sha] = call.val
+			if call, ok := c.blobFlight[key]; ok {
+				if waitCalls == nil {
+					waitCalls = make(map[string]*flightCall[gh.BlobObject])
+				}
+				waitOrder = append(waitOrder, sha)
+				waitCalls[sha] = call
+				continue
+			}
+			call := &flightCall[gh.BlobObject]{done: make(chan struct{})}
+			c.blobFlight[key] = call
+			toFetch = append(toFetch, sha)
+			if ownedCalls == nil {
+				ownedCalls = make(map[string]*flightCall[gh.BlobObject])
+			}
+			ownedCalls[sha] = call
 		}
+		c.blobMu.Unlock()
+
+		if len(toFetch) > 0 {
+			var (
+				fetched        map[string]gh.BlobObject
+				fetchErr       error
+				leaderCanceled bool
+				completed      bool
+			)
+			func() {
+				defer func() {
+					c.blobMu.Lock()
+					for _, sha := range toFetch {
+						key := blobCacheKey{owner: owner, repo: repo, sha: sha}
+						call := ownedCalls[sha]
+						delete(c.blobFlight, key)
+						switch {
+						case !completed:
+							call.err = errCacheFlightPanicked
+						case fetchErr != nil:
+							call.err = fetchErr
+							call.leaderCanceled = leaderCanceled
+						default:
+							blob, ok := fetched[sha]
+							if !ok {
+								call.err = fmt.Errorf("missing blob %q in batch response for %s/%s", sha, owner, repo)
+							} else {
+								call.val = blob
+								c.blobValues[key] = blob
+							}
+						}
+						close(call.done)
+					}
+					c.blobMu.Unlock()
+				}()
+				fetched, fetchErr = r.GetBlobsBySHA(ctx, owner, repo, toFetch)
+				leaderCanceled = fetchErr != nil && ctx.Err() != nil && errors.Is(fetchErr, ctx.Err())
+				completed = true
+			}()
+			if fetchErr != nil {
+				return nil, fetchErr
+			}
+			for _, sha := range toFetch {
+				call := ownedCalls[sha]
+				if call.err != nil {
+					return nil, call.err
+				}
+				out[sha] = call.val
+			}
+		}
+
+		var retrySHAs []string
+		for _, sha := range waitOrder {
+			call := waitCalls[sha]
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-call.done:
+				if call.err != nil {
+					if call.leaderCanceled {
+						if ctx.Err() == nil {
+							retrySHAs = append(retrySHAs, sha)
+							continue
+						}
+						return nil, ctx.Err()
+					}
+					return nil, call.err
+				}
+				out[sha] = call.val
+			}
+		}
+		remaining = retrySHAs
 	}
 	return out, nil
 }

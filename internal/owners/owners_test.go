@@ -16,11 +16,15 @@ package owners
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	gh "github.com/agent-substrate/github-automation/internal/github"
@@ -1073,33 +1077,57 @@ func TestTreeLookupAnyMember(t *testing.T) {
 		}
 	})
 
-	t.Run("batches sibling reads via BlobBatchReader with early exit, binary skip, truncation fallback, and SHA dedupe", func(t *testing.T) {
+	t.Run("batches sibling reads via BlobBatchReader with early exit, binary skip, truncation/null/mismatch/empty-SHA fallback, and SHA dedupe", func(t *testing.T) {
+		dupText := "reviewers:\n  - duprev\n"
+		batch2Text := "reviewers:\n  - batch2rev\n"
+		fillerText := "reviewers:\n  - filler\n"
 		entries := []gh.TreeEntry{
-			{Path: "OWNERS", Type: "blob", Mode: "100644", SHA: "sha-root"},
-			{Path: "a/OWNERS", Type: "blob", Mode: "100644", SHA: "sha-dup"},
-			{Path: "b/OWNERS", Type: "blob", Mode: "100644", SHA: "sha-dup"}, // identical SHA deduped
-			{Path: "c/OWNERS", Type: "blob", Mode: "100644", SHA: "sha-bin"},
-			{Path: "d/OWNERS", Type: "blob", Mode: "100644", SHA: "sha-trunc"},
-			{Path: "e/OWNERS", Type: "blob", Mode: "100644", SHA: "sha-oversized"},
+			{Path: "OWNERS", Type: "blob", Mode: "100644", SHA: "sha-root", Size: 20},
+			{Path: "a/OWNERS", Type: "blob", Mode: "100644", SHA: "sha-dup", Size: int64(len(dupText))},
+			{Path: "b/OWNERS", Type: "blob", Mode: "100644", SHA: "sha-dup", Size: int64(len(dupText))}, // identical SHA deduped within batch
+			{Path: "c/OWNERS", Type: "blob", Mode: "100644", SHA: "sha-bin", Size: 8},
+			{Path: "d/OWNERS", Type: "blob", Mode: "100644", SHA: "sha-trunc", Size: 600000},
+			{Path: "e/OWNERS", Type: "blob", Mode: "100644", SHA: "sha-oversized", Size: 100},
+			{Path: "f/OWNERS", Type: "blob", Mode: "100644", SHA: "sha-nulltext", Size: 25},
+			{Path: "g/OWNERS", Type: "blob", Mode: "100644", SHA: "sha-mismatch", Size: 30},
+			{Path: "h/OWNERS", Type: "blob", Mode: "100644", SHA: "", Size: 23}, // empty SHA falls back to GetFileRaw
 		}
 		files := map[string][]byte{
 			"OWNERS":   []byte("approvers:\n  - root\n"),
 			"d/OWNERS": []byte("reviewers:\n  - truncrev\n"),
+			"f/OWNERS": []byte("reviewers:\n  - nulltextrev\n"),
+			// Invalid raw UTF-8 fails Parse on GetFileRaw fallback even if GraphQL transcoded text would match.
+			"g/OWNERS": []byte("# caf\xe9\nreviewers:\n  - latin1rev\n"),
+			"h/OWNERS": []byte("reviewers:\n  - nosharev\n"),
 		}
 		blobs := map[string]gh.BlobObject{
-			"sha-dup":       {ByteSize: 20, Text: "reviewers:\n  - duprev\n", HasText: true},
+			"sha-dup":       {ByteSize: int64(len(dupText)), Text: dupText, HasText: true},
 			"sha-bin":       {ByteSize: 8, IsBinary: true, HasText: false},
 			"sha-trunc":     {ByteSize: 600000, IsTruncated: true, Text: "partial", HasText: true},
 			"sha-oversized": {ByteSize: maxOwnersFileBytes + 1, Text: "reviewers:\n  - bigrev\n", HasText: true},
+			"sha-nulltext":  {ByteSize: int64(len(files["f/OWNERS"])), IsBinary: false, IsTruncated: false, HasText: false},
+			"sha-mismatch":  {ByteSize: int64(len(files["g/OWNERS"])), IsBinary: false, IsTruncated: false, Text: "# caf\xc3\xa9\nreviewers:\n  - latin1rev\n", HasText: true},
 		}
 		for i := 0; i < gh.MaxGraphQLBlobBatch+10; i++ {
 			p := fmt.Sprintf("z/sub%03d/OWNERS", i)
 			sha := fmt.Sprintf("sha-deep-%03d", i)
-			entries = append(entries, gh.TreeEntry{Path: p, Type: "blob", Mode: "100644", SHA: sha})
+			sz := int64(len(fillerText))
+			switch i {
+			case gh.MaxGraphQLBlobBatch + 2:
+				// Duplicate SHA across chunks should not be batched a second time.
+				sha = "sha-dup"
+				sz = int64(len(dupText))
+			case gh.MaxGraphQLBlobBatch + 5:
+				sz = int64(len(batch2Text))
+			}
+			entries = append(entries, gh.TreeEntry{Path: p, Type: "blob", Mode: "100644", SHA: sha, Size: sz})
+			if sha == "sha-dup" {
+				continue
+			}
 			if i == gh.MaxGraphQLBlobBatch+5 {
-				blobs[sha] = gh.BlobObject{ByteSize: 24, Text: "reviewers:\n  - batch2rev\n", HasText: true}
+				blobs[sha] = gh.BlobObject{ByteSize: int64(len(batch2Text)), Text: batch2Text, HasText: true}
 			} else {
-				blobs[sha] = gh.BlobObject{ByteSize: 20, Text: "reviewers:\n  - filler\n", HasText: true}
+				blobs[sha] = gh.BlobObject{ByteSize: int64(len(fillerText)), Text: fillerText, HasText: true}
 			}
 		}
 
@@ -1118,8 +1146,17 @@ func TestTreeLookupAnyMember(t *testing.T) {
 		if err != nil || !res.Matched || br.batchCalls != 1 || len(br.readPaths) != 0 {
 			t.Fatalf("expected 1 batch call and 0 GetFileRaw calls for batch-1 hit, res=%+v batchCalls=%d readPaths=%v err=%v", res, br.batchCalls, br.readPaths, err)
 		}
-		if len(br.batchSHAs) != gh.MaxGraphQLBlobBatch-1 {
-			t.Fatalf("expected sha-dup deduplicated in batch 1 (%d SHAs), got %d", gh.MaxGraphQLBlobBatch-1, len(br.batchSHAs))
+		if len(br.batchSHAs) != gh.MaxGraphQLBlobBatch {
+			t.Fatalf("expected full batch of %d unique SHAs in batch 1, got %d", gh.MaxGraphQLBlobBatch, len(br.batchSHAs))
+		}
+		dupCount := 0
+		for _, s := range br.batchSHAs {
+			if s == "sha-dup" {
+				dupCount++
+			}
+		}
+		if dupCount != 1 {
+			t.Fatalf("expected sha-dup once in batch 1, got %d", dupCount)
 		}
 
 		// Truncated blob falls back to GetFileRaw for just d/OWNERS and matches truncrev in batch 1.
@@ -1130,12 +1167,46 @@ func TestTreeLookupAnyMember(t *testing.T) {
 			t.Fatalf("expected truncated blob fallback to GetFileRaw for d/OWNERS, res=%+v batchCalls=%d readPaths=%v err=%v", res, br.batchCalls, br.readPaths, err)
 		}
 
-		// Match in batch 2 uses 2 GraphQL batch calls and skips binary/oversized siblings.
+		// Non-binary null-text blob falls back to GetFileRaw and matches nulltextrev.
 		br.readPaths = nil
 		br.batchCalls = 0
+		res, err = tree.LookupAnyMember(context.Background(), br, []string{"nulltextrev"})
+		if err != nil || !res.Matched || br.batchCalls != 1 || !slices.Equal(br.readPaths, []string{"d/OWNERS", "f/OWNERS"}) {
+			t.Fatalf("expected null-text blob fallback to match nulltextrev, res=%+v batchCalls=%d readPaths=%v err=%v", res, br.batchCalls, br.readPaths, err)
+		}
+
+		// Byte-size-mismatched transcoded GraphQL text falls back to GetFileRaw, where invalid UTF-8 is rejected.
+		br.readPaths = nil
+		br.batchCalls = 0
+		res, err = tree.LookupAnyMember(context.Background(), br, []string{"latin1rev"})
+		if err != nil || res.Matched {
+			t.Fatalf("expected byte-size-mismatched invalid UTF-8 blob to fail closed via GetFileRaw, res=%+v err=%v", res, err)
+		}
+
+		// Empty-SHA entry falls back to GetFileRaw and matches nosharev in batch 1.
+		br.readPaths = nil
+		br.batchCalls = 0
+		res, err = tree.LookupAnyMember(context.Background(), br, []string{"nosharev"})
+		if err != nil || !res.Matched || br.batchCalls != 1 || !slices.Contains(br.readPaths, "h/OWNERS") {
+			t.Fatalf("expected empty-SHA entry to fall back to GetFileRaw and match nosharev, res=%+v batchCalls=%d readPaths=%v err=%v", res, br.batchCalls, br.readPaths, err)
+		}
+
+		// Match in batch 2 uses 2 GraphQL batch calls, skips binary/oversized siblings, and never re-batches cross-chunk sha-dup.
+		br.readPaths = nil
+		br.batchCalls = 0
+		br.batchSHAs = nil
 		res, err = tree.LookupAnyMember(context.Background(), br, []string{"batch2rev"})
 		if err != nil || !res.Matched || br.batchCalls != 2 {
 			t.Fatalf("expected 2 batch calls for batch-2 match, res=%+v batchCalls=%d err=%v", res, br.batchCalls, err)
+		}
+		dupCount = 0
+		for _, s := range br.batchSHAs {
+			if s == "sha-dup" {
+				dupCount++
+			}
+		}
+		if dupCount != 1 {
+			t.Fatalf("expected cross-chunk sha-dup to be batched only once, got %d", dupCount)
 		}
 
 		// Oversized and binary blobs never grant membership.
@@ -1145,12 +1216,213 @@ func TestTreeLookupAnyMember(t *testing.T) {
 			t.Fatalf("expected oversized/outsider miss across 2 batches, res=%+v batchCalls=%d err=%v", res, br.batchCalls, err)
 		}
 
+		// Missing blob in raw BlobBatchReader response fails closed.
+		delete(br.blobs, "sha-dup")
+		if _, err := tree.LookupAnyMember(context.Background(), br, []string{"outsider"}); err == nil {
+			t.Fatal("expected missing blob in BlobBatchReader response to fail closed")
+		}
+		br.blobs["sha-dup"] = gh.BlobObject{ByteSize: int64(len(dupText)), Text: dupText, HasText: true}
+
 		// Batch API error fails closed and propagates.
 		br.batchErr = errors.New("graphql unavailable")
 		if _, err := tree.LookupAnyMember(context.Background(), br, []string{"duprev"}); err == nil {
 			t.Fatal("expected GetBlobsBySHA error to propagate")
 		}
 	})
+
+	t.Run("non-batch LookupAnyMember dedupes duplicate SHAs and BlobFileReader caches fallback reads across commits", func(t *testing.T) {
+		entries := []gh.TreeEntry{
+			{Path: "OWNERS", Type: "blob", Mode: "100644", SHA: "sha-root"},
+			{Path: "a/OWNERS", Type: "blob", Mode: "100644", SHA: "sha-same"},
+			{Path: "b/OWNERS", Type: "blob", Mode: "100644", SHA: "sha-same"},
+		}
+		files := map[string][]byte{
+			"OWNERS":   []byte("approvers:\n  - root\n"),
+			"a/OWNERS": []byte("reviewers:\n  - peer\n"),
+			"b/OWNERS": []byte("reviewers:\n  - peer\n"),
+		}
+		r := &fakeRepoReader{sha: "c1", entries: entries, files: files}
+		tree, err := LoadFromSHA(context.Background(), r, "o", "r", "c1", []string{"main.go"})
+		if err != nil {
+			t.Fatalf("LoadFromSHA failed: %v", err)
+		}
+		r.readPaths = nil
+		if res, err := tree.LookupAnyMember(context.Background(), r, []string{"outsider"}); err != nil || res.Matched {
+			t.Fatalf("expected miss, res=%+v err=%v", res, err)
+		}
+		if len(r.readPaths) != 1 {
+			t.Fatalf("expected non-batch path to dedupe identical sibling SHA to 1 GetFileRaw call, got %v", r.readPaths)
+		}
+
+		// Truncated GraphQL fallback reuses ReadCache.GetFileRawByBlob across two distinct commit SHAs.
+		cache := NewReadCache()
+		truncRaw := []byte("reviewers:\n  - cachedrev\n")
+		truncEntries := []gh.TreeEntry{
+			{Path: "OWNERS", Type: "blob", Mode: "100644", SHA: "sha-root"},
+			{Path: "t/OWNERS", Type: "blob", Mode: "100644", SHA: "sha-trunc", Size: int64(len(truncRaw))},
+		}
+		base1 := &fakeRepoReader{sha: "commit1", entries: truncEntries, files: map[string][]byte{"OWNERS": files["OWNERS"], "t/OWNERS": truncRaw}}
+		base2 := &fakeRepoReader{sha: "commit2", entries: truncEntries, files: map[string][]byte{"OWNERS": files["OWNERS"], "t/OWNERS": truncRaw}}
+		truncBlobs := map[string]gh.BlobObject{
+			"sha-trunc": {ByteSize: int64(len(truncRaw)), IsTruncated: true, Text: "rev", HasText: true},
+		}
+		br1 := &cachedBatchFileReader{cache: cache, base: &fakeBatchRepoReader{fakeRepoReader: base1, blobs: truncBlobs}}
+		br2 := &cachedBatchFileReader{cache: cache, base: &fakeBatchRepoReader{fakeRepoReader: base2, blobs: truncBlobs}}
+
+		t1, err := LoadFromSHA(context.Background(), br1, "o", "r", "commit1", []string{"main.go"})
+		if err != nil {
+			t.Fatalf("LoadFromSHA commit1 failed: %v", err)
+		}
+		t2, err := LoadFromSHA(context.Background(), br2, "o", "r", "commit2", []string{"main.go"})
+		if err != nil {
+			t.Fatalf("LoadFromSHA commit2 failed: %v", err)
+		}
+		base1.readPaths = nil
+		base2.readPaths = nil
+		if res, err := t1.LookupAnyMember(context.Background(), br1, []string{"cachedrev"}); err != nil || !res.Matched {
+			t.Fatalf("commit1 lookup failed: res=%+v err=%v", res, err)
+		}
+		if res, err := t2.LookupAnyMember(context.Background(), br2, []string{"cachedrev"}); err != nil || !res.Matched {
+			t.Fatalf("commit2 lookup failed: res=%+v err=%v", res, err)
+		}
+		if len(base1.readPaths) != 1 || len(base2.readPaths) != 0 {
+			t.Fatalf("expected truncated fallback GetFileRaw once across commits via BlobFileReader, got c1=%v c2=%v", base1.readPaths, base2.readPaths)
+		}
+	})
+
+	t.Run("GraphQL batch byte budget splits 1 MiB siblings below 20 MiB response limit", func(t *testing.T) {
+		const numSiblings = 3 // 3 * 1 MiB exceeds maxGraphQLBatchBytes (2 MiB) -> [2, 1] batches
+		suffix := "\nreviewers:\n  - bigmatch\n"
+		missSuffix := "\nreviewers:\n  - nobody00\n"
+		pad := "# " + strings.Repeat("a", maxOwnersFileBytes-len(suffix)-2)
+		blobs := make(map[string]string, numSiblings)
+		entries := []gh.TreeEntry{
+			{Path: "OWNERS", Type: "blob", Mode: "100644", SHA: "sha-root", Size: 20},
+		}
+		for i := 0; i < numSiblings; i++ {
+			sha := fmt.Sprintf("sha-big-%02d", i)
+			content := pad + missSuffix
+			if i == numSiblings-1 {
+				content = pad + suffix
+			}
+			blobs[sha] = content
+			entries = append(entries, gh.TreeEntry{
+				Path: fmt.Sprintf("s%02d/OWNERS", i),
+				Type: "blob",
+				Mode: "100644",
+				SHA:  sha,
+				Size: int64(len(content)),
+			})
+		}
+
+		var batchSizes []int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Variables map[string]any `json:"variables"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			repoMap := make(map[string]any)
+			count := 0
+			for k, v := range req.Variables {
+				if !strings.HasPrefix(k, "b") {
+					continue
+				}
+				count++
+				sha := v.(string)
+				txt := blobs[sha]
+				repoMap[k] = map[string]any{
+					"__typename":  "Blob",
+					"byteSize":    len(txt),
+					"isBinary":    false,
+					"isTruncated": false,
+					"text":        txt,
+				}
+			}
+			batchSizes = append(batchSizes, count)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"repository": repoMap}})
+		}))
+		defer srv.Close()
+
+		ghClient := gh.NewClient("tok", gh.WithGraphQLURL(srv.URL))
+		base := &fakeRepoReader{
+			sha:     "bigbase",
+			entries: entries,
+			files:   map[string][]byte{"OWNERS": []byte("approvers:\n  - root\n")},
+		}
+		reader := &ghBlobBackedReader{fakeRepoReader: base, gh: ghClient}
+		tree, err := LoadFromSHA(context.Background(), reader, "o", "r", "bigbase", []string{"main.go"})
+		if err != nil {
+			t.Fatalf("LoadFromSHA failed: %v", err)
+		}
+		res, err := tree.LookupAnyMember(context.Background(), reader, []string{"bigmatch"})
+		if err != nil || !res.Matched {
+			t.Fatalf("expected byte-budgeted GraphQL batches to succeed, res=%+v err=%v", res, err)
+		}
+		if !slices.Equal(batchSizes, []int{2, 1}) {
+			t.Fatalf("expected GraphQL batch sizes [2 1] under 2 MiB budget, got %v", batchSizes)
+		}
+
+		// Omitted/zero tree sizes are charged conservatively as maxOwnersFileBytes so missing sizes still split [2 1].
+		noSizeEntries := slices.Clone(entries)
+		for i := range noSizeEntries {
+			noSizeEntries[i].Size = 0
+		}
+		batchSizes = nil
+		baseNoSize := &fakeRepoReader{
+			sha:     "bigbase-nosize",
+			entries: noSizeEntries,
+			files:   map[string][]byte{"OWNERS": []byte("approvers:\n  - root\n")},
+		}
+		readerNoSize := &ghBlobBackedReader{fakeRepoReader: baseNoSize, gh: ghClient}
+		treeNoSize, err := LoadFromSHA(context.Background(), readerNoSize, "o", "r", "bigbase-nosize", []string{"main.go"})
+		if err != nil {
+			t.Fatalf("LoadFromSHA (missing sizes) failed: %v", err)
+		}
+		res, err = treeNoSize.LookupAnyMember(context.Background(), readerNoSize, []string{"bigmatch"})
+		if err != nil || !res.Matched {
+			t.Fatalf("expected missing-size GraphQL batches to succeed, res=%+v err=%v", res, err)
+		}
+		if !slices.Equal(batchSizes, []int{2, 1}) {
+			t.Fatalf("expected missing-size GraphQL batch sizes [2 1], got %v", batchSizes)
+		}
+	})
+}
+
+type cachedBatchFileReader struct {
+	cache *ReadCache
+	base  *fakeBatchRepoReader
+}
+
+func (r *cachedBatchFileReader) GetBranchHeadSHA(ctx context.Context, owner, repo, branch string) (string, error) {
+	return r.base.GetBranchHeadSHA(ctx, owner, repo, branch)
+}
+func (r *cachedBatchFileReader) ListTree(ctx context.Context, owner, repo, sha string) ([]gh.TreeEntry, bool, error) {
+	return r.cache.ListTree(ctx, r.base, owner, repo, sha)
+}
+func (r *cachedBatchFileReader) ListTreeNonRecursive(ctx context.Context, owner, repo, treeSHA string) ([]gh.TreeEntry, bool, error) {
+	return r.cache.ListTreeNonRecursive(ctx, r.base, owner, repo, treeSHA)
+}
+func (r *cachedBatchFileReader) GetFileRaw(ctx context.Context, owner, repo, ref, filePath string) ([]byte, error) {
+	return r.cache.GetFileRaw(ctx, r.base, owner, repo, ref, filePath)
+}
+func (r *cachedBatchFileReader) GetFileRawByBlob(ctx context.Context, owner, repo, ref, filePath, blobSHA string) ([]byte, error) {
+	return r.cache.GetFileRawByBlob(ctx, r.base, owner, repo, ref, filePath, blobSHA)
+}
+func (r *cachedBatchFileReader) GetBlobsBySHA(ctx context.Context, owner, repo string, shas []string) (map[string]gh.BlobObject, error) {
+	return r.cache.GetBlobsBySHA(ctx, r.base, owner, repo, shas)
+}
+func (r *cachedBatchFileReader) IsNotFound(err error) bool { return r.base.IsNotFound(err) }
+
+type ghBlobBackedReader struct {
+	*fakeRepoReader
+	gh *gh.Client
+}
+
+func (r *ghBlobBackedReader) GetBlobsBySHA(ctx context.Context, owner, repo string, shas []string) (map[string]gh.BlobObject, error) {
+	return r.gh.GetBlobsBySHA(ctx, owner, repo, shas)
 }
 
 type fakeBatchRepoReader struct {

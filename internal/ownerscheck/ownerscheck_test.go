@@ -30,6 +30,7 @@ import (
 	"unicode/utf8"
 
 	gh "github.com/agent-substrate/github-automation/internal/github"
+	"github.com/agent-substrate/github-automation/internal/owners"
 )
 
 type fakeClient struct {
@@ -2718,7 +2719,7 @@ func TestAuthorSelfApproval(t *testing.T) {
 		fcErr.files[1] = []gh.PullRequestFile{{Filename: "pkg/net/dial.go"}}
 		fcErr.reviews[1] = []gh.Review{{ID: 6, User: gh.User{ID: 31, Login: "storagerev", Type: "User"}, State: "APPROVED", CommitID: "h1", SubmittedAt: "2026-12-09T01:00:00Z"}}
 		if _, err := Run(context.Background(), fcErr, Options{Owner: "o", Repo: "r", PRNumber: 1, DryRun: true}); err == nil || !gh.IsTransientError(err) {
-			t.Fatalf("expected transient error from HasAnyMember to propagate, got %v", err)
+			t.Fatalf("expected transient error from LookupAnyMember to propagate, got %v", err)
 		}
 	})
 
@@ -2945,6 +2946,106 @@ func TestAuthorSelfApproval(t *testing.T) {
 		results2, err := RunSweep(context.Background(), fc, Options{Owner: "o", Repo: "r", OwnersAppID: 777, SweepConcurrency: 1}, 0)
 		if err != nil || len(results2) != 2 || len(fc.created) != 0 {
 			t.Fatalf("expected unchanged self-approved sweep to skip republish across base SHA move, created=%d err=%v", len(fc.created), err)
+		}
+	})
+
+	t.Run("RunSweep wires BlobBatchReader and shares blob cache with sweepMergeGroups", func(t *testing.T) {
+		fc := newFixture()
+		fc.owners["mgbase"] = fc.owners["livebase111"]
+		// Use a different live base SHA when sweepMergeGroups runs so ListTree/GetFileRaw see a fresh commit,
+		// while the shared ReadCache still reuses the sibling blob fetched during the PR sweep.
+		fc.branchSHASeq = map[string][]string{"main": {"livebase111", "mgbase"}}
+		mgRef := gh.GitRef{Ref: "refs/heads/gh-readonly-queue/main/pr-1-abc"}
+		mgRef.Object.SHA = "mg1"
+		fc.matchingRefs = []gh.GitRef{mgRef}
+		fc.mqEntries = []gh.MergeQueueEntry{{
+			State:                 "AWAITING_CHECKS",
+			PRNumber:              1,
+			PRHeadRefOID:          "h1",
+			BaseCommitOID:         "livebase111",
+			HeadCommitOID:         "mg1",
+			EnqueuedAt:            time.Now().Add(-10 * time.Minute),
+			HeadCommitCommittedAt: time.Now().Add(-10 * time.Minute),
+		}}
+		fc.cmp = &gh.Comparison{
+			Status:       "ahead",
+			TotalCommits: 1,
+			Commits: []gh.Commit{
+				{SHA: "mg1", Parents: []gh.CommitRef{{SHA: "livebase111"}}},
+			},
+		}
+		fc.commitFiles = map[string][]gh.PullRequestFile{
+			"mg1": {{Filename: "pkg/net/dial.go"}},
+		}
+		fc.prs[1] = &gh.PullRequest{
+			Number: 1, State: "open", User: gh.User{ID: 20, Login: "NetOwner", Type: "User"},
+			Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "h1"},
+			Commits: 1, ChangedFiles: 1,
+		}
+		fc.prs[2] = &gh.PullRequest{
+			Number: 2, State: "open", User: gh.User{ID: 20, Login: "NetOwner", Type: "User"},
+			Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "h2"},
+			Commits: 1, ChangedFiles: 1,
+		}
+		fc.files[1] = []gh.PullRequestFile{{Filename: "pkg/net/dial.go"}}
+		fc.files[2] = []gh.PullRequestFile{{Filename: "pkg/net/dial.go"}}
+		fc.reviews[1] = []gh.Review{{ID: 1, User: gh.User{ID: 31, Login: "storagerev", Type: "User"}, State: "APPROVED", CommitID: "h1"}}
+		fc.reviews[2] = []gh.Review{{ID: 2, User: gh.User{ID: 31, Login: "storagerev", Type: "User"}, State: "APPROVED", CommitID: "h2"}}
+		fc.openPRs = []gh.OpenPullRequestSummary{
+			{Number: 1, HeadRefOID: "h1", BaseRefName: "main"},
+			{Number: 2, HeadRefOID: "h2", BaseRefName: "main"},
+		}
+		bc := newBatchBlobFakeClient(fc)
+		results, err := RunSweep(context.Background(), bc, Options{Owner: "o", Repo: "r", OwnersAppID: 777, SweepConcurrency: 1, DryRun: true}, 0)
+		if err != nil || len(results) != 3 {
+			t.Fatalf("expected 2 PR results + 1 merge_group result, got len=%d err=%v", len(results), err)
+		}
+		for _, r := range results {
+			if !r.Approved {
+				t.Fatalf("expected all swept results approved, got %+v", r)
+			}
+		}
+		if bc.blobBatchCalls != 1 {
+			t.Fatalf("expected 1 shared GetBlobsBySHA call across PR sweep and sweepMergeGroups, got %d", bc.blobBatchCalls)
+		}
+		// Only root + pkg/net OWNERS at livebase111 and mgbase (4 ancestor files), 0 sibling GetFileRaw calls.
+		if fc.getFileCalls != 4 {
+			t.Fatalf("expected 4 ancestor GetFileRaw calls (0 sibling REST reads), got %d", fc.getFileCalls)
+		}
+	})
+
+	t.Run("capped sibling scan note and empty-login User skip reason", func(t *testing.T) {
+		fc := newFixture()
+		for i := 0; i < owners.MaxPeerOwnersFiles+2; i++ {
+			fc.owners["livebase111"][fmt.Sprintf("pkg/area%03d/OWNERS", i)] = []byte("reviewers:\n  - someoneelse\n")
+		}
+		fc.prs[1] = &gh.PullRequest{
+			Number: 1, State: "open", User: gh.User{ID: 20, Login: "NetOwner", Type: "User"},
+			Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "h1"},
+			Commits: 1, ChangedFiles: 1,
+		}
+		fc.files[1] = []gh.PullRequestFile{{Filename: "pkg/net/dial.go"}}
+		fc.reviews[1] = []gh.Review{
+			{ID: 1, User: gh.User{ID: 31, Login: "outsider", Type: "User"}, State: "APPROVED", CommitID: "h1"},
+			{ID: 2, User: gh.User{ID: 32, Login: "", Type: "User"}, State: "APPROVED", CommitID: "h1"},
+		}
+		bc := newBatchBlobFakeClient(fc)
+		res, err := Run(context.Background(), bc, Options{Owner: "o", Repo: "r", PRNumber: 1, DryRun: true})
+		if err != nil || res.Approved || !res.Decisions[0].NeedsPeerReview {
+			t.Fatalf("expected capped lookup to remain unapproved, res=%+v err=%v", res, err)
+		}
+		wantCapNote := fmt.Sprintf("sibling OWNERS scan reached the %d-file cap", owners.MaxPeerOwnersFiles)
+		if !strings.Contains(res.Summary, wantCapNote) {
+			t.Errorf("expected summary to contain %q, got:\n%s", wantCapNote, res.Summary)
+		}
+		foundEmptyLogin := false
+		for _, sk := range res.Decisions[0].SkippedReviews {
+			if sk.ReviewID == 2 && sk.Reason == "reviewer login is empty" {
+				foundEmptyLogin = true
+			}
+		}
+		if !foundEmptyLogin {
+			t.Errorf("expected empty-login User review to report 'reviewer login is empty', got %+v", res.Decisions[0].SkippedReviews)
 		}
 	})
 }

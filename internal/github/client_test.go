@@ -907,29 +907,51 @@ func TestClientHardening(t *testing.T) {
 	})
 
 	t.Run("GetBlobsBySHA batches GraphQL blob reads, dedupes, chunks, and fails closed", func(t *testing.T) {
-		var calls int
+		var (
+			calls      int
+			batchSizes []int
+		)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls++
 			var req struct {
+				Query     string         `json:"query"`
 				Variables map[string]any `json:"variables"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			repoMap := make(map[string]any)
-			for k, v := range req.Variables {
-				if !strings.HasPrefix(k, "b") {
-					continue
+			if req.Variables["owner"] != "o" || req.Variables["repo"] != "r" {
+				http.Error(w, "unexpected owner/repo variables", http.StatusBadRequest)
+				return
+			}
+			if !strings.Contains(req.Query, "query($owner: String!, $repo: String!") || !strings.Contains(req.Query, "repository(owner: $owner, name: $repo)") {
+				http.Error(w, "malformed graphql query header", http.StatusBadRequest)
+				return
+			}
+			n := len(req.Variables) - 2
+			batchSizes = append(batchSizes, n)
+			repoMap := make(map[string]any, n)
+			for i := 0; i < n; i++ {
+				k := fmt.Sprintf("b%d", i)
+				decl := fmt.Sprintf("$%s: GitObjectID!", k)
+				sel := fmt.Sprintf("%s: object(oid: $%s) { __typename ... on Blob { byteSize isBinary isTruncated text } }", k, k)
+				if !strings.Contains(req.Query, decl) || !strings.Contains(req.Query, sel) {
+					http.Error(w, "missing declaration or alias for "+k, http.StatusBadRequest)
+					return
 				}
-				sha := v.(string)
+				sha, ok := req.Variables[k].(string)
+				if !ok {
+					http.Error(w, "missing variable "+k, http.StatusBadRequest)
+					return
+				}
 				switch sha {
 				case "sha-bin":
 					repoMap[k] = map[string]any{"__typename": "Blob", "byteSize": 4, "isBinary": true, "isTruncated": false, "text": nil}
 				case "sha-trunc":
 					repoMap[k] = map[string]any{"__typename": "Blob", "byteSize": 600000, "isBinary": false, "isTruncated": true, "text": "partial"}
 				default:
-					repoMap[k] = map[string]any{"__typename": "Blob", "byteSize": len(sha), "isBinary": false, "isTruncated": false, "text": "content:" + sha}
+					repoMap[k] = map[string]any{"__typename": "Blob", "byteSize": len("content:" + sha), "isBinary": false, "isTruncated": false, "text": "content:" + sha}
 				}
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"repository": repoMap}})
@@ -953,8 +975,8 @@ func TestClientHardening(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetBlobsBySHA failed: %v", err)
 		}
-		if calls != 2 {
-			t.Fatalf("expected 2 chunked GraphQL calls for %d unique blobs, got %d", MaxGraphQLBlobBatch+5, calls)
+		if calls != 2 || len(batchSizes) != 2 || batchSizes[0] != MaxGraphQLBlobBatch || batchSizes[1] != 5 {
+			t.Fatalf("expected 2 chunked GraphQL calls [50, 5], got calls=%d batchSizes=%v", calls, batchSizes)
 		}
 		if len(got) != MaxGraphQLBlobBatch+5 {
 			t.Fatalf("expected %d blobs, got %d", MaxGraphQLBlobBatch+5, len(got))
